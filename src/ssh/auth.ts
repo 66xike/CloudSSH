@@ -6,8 +6,13 @@ import {
   SSH_MSG_USERAUTH_REQUEST,
   SSH_MSG_USERAUTH_SUCCESS,
 } from '../types';
-import { concat, encodeString, encodeUint32, readUint32 } from './utils';
+import { concat, encodeString, encodeUint32, readUint32, toSSHMPInt } from './utils';
 import { type EcNamedCurve, type RsaComponents, parsePkcs1Rsa, parsePkcs8, parseSec1Ec } from './pkcs';
+import {
+  extractPrivateKeyAndCertificate,
+  parseOpenSshUserCertificate,
+  type UserCertificateInfo,
+} from './user-cert';
 
 // SSH key type constants
 const SSH_ED25519 = 'ssh-ed25519';
@@ -44,10 +49,8 @@ function base64UrlDecode(value: string): Uint8Array {
  * 非法字符给出友好错误而不是浏览器原生 InvalidCharacterError。
  */
 function decodePemBase64(body: string): Uint8Array {
-  const b64 = body
-    .split(/\s+/)
-    .filter(Boolean)
-    .join('');
+  const b64 = body.replace(/\s+/g, '');
+  if (b64.length > 4 * Math.ceil(64 * 1024 / 3)) throw new Error('私钥体积超出限制');
   try {
     return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
   } catch {
@@ -287,6 +290,34 @@ export class SSHAuth {
   }
 
   /**
+   * 解析并校验私钥（可附带 OpenSSH 用户证书），返回算法类型与标准 SHA-256 公钥指纹。
+   * 用于凭据库保存/轮换时提前校验格式，并生成可供运维核对的公开元数据。
+   */
+  static async inspectPrivateKey(rawInput: string): Promise<{
+    keyType: string;
+    fingerprint: string;
+    hasCertificate: boolean;
+  }> {
+    const { privateKey, certificate } = extractPrivateKeyAndCertificate(rawInput);
+    const { publicKeyBlob, keyType } = await SSHAuth.parsePrivateKey(privateKey);
+
+    if (certificate) {
+      const certInfo = parseOpenSshUserCertificate(certificate);
+      if (!SSHAuth.bytesEqual(publicKeyBlob, certInfo.publicKeyBlob)) {
+        throw new Error('私钥与证书不匹配：证书公钥与私钥不一致');
+      }
+    }
+
+    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', publicKeyBlob));
+    const fingerprint = `SHA256:${btoa(String.fromCharCode(...hash)).replace(/=+$/, '')}`;
+    return {
+      keyType,
+      fingerprint,
+      hasCertificate: Boolean(certificate),
+    };
+  }
+
+  /**
    * Build a public key auth request for any supported key type (RFC 4252 §7).
    * Automatically detects key type from the private key PEM.
    *
@@ -299,30 +330,64 @@ export class SSHAuth {
    * 默认（未提供 serverSigAlgs）使用 `rsa-sha2-256`，绝不再静默降级到 SHA-1。
    *
    * @param username            SSH 用户名
-   * @param privateKeyPEM       OpenSSH 私钥 PEM
+   * @param privateKeyPEM       OpenSSH 私钥 PEM（若同时包含证书单行，会自动提取）
    * @param sessionID           会话 ID（用于签名）
    * @param serverSigAlgs       服务端 SSH_MSG_EXT_INFO 的 server-sig-algs 列表
    * @param allowLegacyRsaSha1  是否允许 ssh-rsa(SHA-1) 兼容
+   * @param certificate         可选 OpenSSH 用户证书（单行文本、Base64 或 Uint8Array wire blob）
    */
   static async buildPublicKeyAuthRequest(
     username: string,
     privateKeyPEM: string,
     sessionID: Uint8Array,
     serverSigAlgs?: string[],
-    allowLegacyRsaSha1: boolean = false
+    allowLegacyRsaSha1: boolean = false,
+    certificate?: string | Uint8Array
   ): Promise<Uint8Array> {
+    // 自动兼容私钥文本中合并附带证书单行的情况
+    let effectiveKeyPem = privateKeyPEM;
+    let effectiveCert = certificate;
+    if (!effectiveCert && typeof privateKeyPEM === 'string') {
+      const extracted = extractPrivateKeyAndCertificate(privateKeyPEM);
+      effectiveKeyPem = extracted.privateKey;
+      effectiveCert = extracted.certificate;
+    }
+
     const { signingKey, publicKeyBlob, keyType, rsaPkcs8 } =
-      await SSHAuth.parsePrivateKey(privateKeyPEM);
+      await SSHAuth.parsePrivateKey(effectiveKeyPem);
+
+    // 若提供了用户证书，解析证书并校验私钥与证书匹配性
+    let certInfo: UserCertificateInfo | undefined;
+    if (effectiveCert) {
+      certInfo = parseOpenSshUserCertificate(effectiveCert);
+      if (!SSHAuth.bytesEqual(publicKeyBlob, certInfo.publicKeyBlob)) {
+        throw new Error('私钥与证书不匹配：证书公钥与私钥不一致');
+      }
+      // 不在客户端比对 principals。空列表表示任意用户；非空时 sshd 仍可用
+      // AuthorizedPrincipalsFile/Command 映射到不同 Unix 用户（Cloudflare 进阶配置）。
+    }
 
     // 确定 request / signature 外层算法名（公钥 blob 内部类型不变）
-    let requestAlgo = keyType;
+    let requestAlgo = certInfo ? certInfo.certType : keyType;
     let signatureAlgo = keyType;
 
     if (keyType === SSH_RSA) {
       const chosen = SSHAuth.selectRsaSigAlgorithm(serverSigAlgs, allowLegacyRsaSha1);
-      requestAlgo = chosen;
       signatureAlgo = chosen;
+      if (certInfo) {
+        requestAlgo =
+          chosen === 'rsa-sha2-512'
+            ? 'rsa-sha2-512-cert-v01@openssh.com'
+            : chosen === 'rsa-sha2-256'
+              ? 'rsa-sha2-256-cert-v01@openssh.com'
+              : 'ssh-rsa-cert-v01@openssh.com';
+      } else {
+        requestAlgo = chosen;
+      }
     }
+
+    // 证书认证时使用完整的证书 wire blob，普通认证使用裸公钥 blob
+    const outKeyBlob = certInfo ? certInfo.rawBlob : publicKeyBlob;
 
     // Build the request body (without signature first)
     const requestBody = concat(
@@ -332,7 +397,7 @@ export class SSHAuth {
       encodeString('publickey'),
       new Uint8Array([0x01]), // TRUE = has signature
       encodeString(requestAlgo),
-      encodeString(publicKeyBlob)
+      encodeString(outKeyBlob)
     );
 
     // Data to sign: session_id_string || request_body
@@ -387,6 +452,15 @@ export class SSHAuth {
     return concat(requestBody, encodeString(signatureBlob));
   }
 
+  /** 恒时/安全比较两个字节数组是否一致 */
+  private static bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
   /**
    * 根据服务端 server-sig-algs 与本地策略选择 RSA 签名算法。
    * 优先 rsa-sha2-512，其次 rsa-sha2-256；ssh-rsa(SHA-1) 仅在显式启用且服务器支持时使用。
@@ -411,7 +485,7 @@ export class SSHAuth {
       if (serverSet.has(algo)) return algo;
     }
     throw new Error(
-      `no_supported_rsa_signature_algorithm: server=[${serverSigAlgs.join(',')}] local=[${localOrder.join(',')}]`
+      `no_supported_rsa_signature_algorithm: no match for ${localOrder.join(',')}`
     );
   }
 
@@ -536,17 +610,19 @@ export class SSHAuth {
    */
   private static async parsePrivateKey(pem: string): Promise<ParsedKey> {
     const { format, der } = SSHAuth.extractPrivateMaterial(pem);
-    switch (format) {
-      case 'openssh':
-        return SSHAuth.parseOpenSSHPrivateKey(der);
-      case 'pkcs1':
-        return SSHAuth.parsedKeyFromPkcs1(der);
-      case 'sec1':
-        return SSHAuth.parsedKeyFromSec1(der);
-      case 'pkcs8':
-        return SSHAuth.parsedKeyFromPkcs8(der);
-      default:
-        throw new Error(`不支持的私钥封装格式: ${format}`);
+    try {
+      switch (format) {
+        case 'openssh':
+          return await SSHAuth.parseOpenSSHPrivateKey(der);
+        case 'pkcs1':
+          return await SSHAuth.parsedKeyFromPkcs1(der);
+        case 'sec1':
+          return await SSHAuth.parsedKeyFromSec1(der);
+        case 'pkcs8':
+          return await SSHAuth.parsedKeyFromPkcs8(der);
+      }
+    } finally {
+      der.fill(0);
     }
   }
 
@@ -940,6 +1016,12 @@ export class SSHAuth {
     q: Uint8Array,
     iqmp: Uint8Array
   ): Uint8Array {
+    const invalidPrime = (prime: Uint8Array) => {
+      const first = prime.findIndex(byte => byte !== 0);
+      return first < 0 || (first === prime.length - 1 && prime[first] === 1);
+    };
+    if (invalidPrime(p) || invalidPrime(q)) throw new Error('无效的 RSA 私钥素数');
+
     const version = SSHAuth.buildDERInteger(new Uint8Array([0]));
     const modulus = SSHAuth.buildDERInteger(n);
     const publicExp = SSHAuth.buildDERInteger(e);
@@ -947,10 +1029,9 @@ export class SSHAuth {
     const prime1 = SSHAuth.buildDERInteger(p);
     const prime2 = SSHAuth.buildDERInteger(q);
 
-    const pMinus1 = SSHAuth.bigIntSubtract(p, new Uint8Array([1]));
-    const qMinus1 = SSHAuth.bigIntSubtract(q, new Uint8Array([1]));
-    const exponent1 = SSHAuth.buildDERInteger(SSHAuth.bigIntMod(d, pMinus1));
-    const exponent2 = SSHAuth.buildDERInteger(SSHAuth.bigIntMod(d, qMinus1));
+    const one = Uint8Array.of(1);
+    const exponent1 = SSHAuth.buildDERInteger(SSHAuth.bigIntMod(d, SSHAuth.bigIntSubtract(p, one)));
+    const exponent2 = SSHAuth.buildDERInteger(SSHAuth.bigIntMod(d, SSHAuth.bigIntSubtract(q, one)));
     const coefficient = SSHAuth.buildDERInteger(iqmp);
 
     return SSHAuth.buildDERSequence(
@@ -1001,12 +1082,11 @@ export class SSHAuth {
    * Build DER INTEGER.
    */
   private static buildDERInteger(value: Uint8Array): Uint8Array {
-    let data = value;
-    if (data.length > 0 && (data[0] & 0x80) !== 0) {
+    let start = 0;
+    while (start < value.length - 1 && value[start] === 0) start++;
+    let data = value.length ? value.subarray(start) : Uint8Array.of(0);
+    if ((data[0] & 0x80) !== 0) {
       data = concat(new Uint8Array([0]), data);
-    }
-    while (data.length > 1 && data[0] === 0 && data[1] === 0) {
-      data = data.slice(1);
     }
 
     return concat(new Uint8Array([0x02]), SSHAuth.encodeDERLength(data.length), data);
@@ -1088,14 +1168,11 @@ export class SSHAuth {
       return value;
     };
 
-    let r = readInteger();
-    let s = readInteger();
+    const r = readInteger();
+    const s = readInteger();
     if (offset !== sequenceEnd) throw new Error('无效的 DER 签名格式');
 
-    while (r.length > 1 && r[0] === 0) r = r.slice(1);
-    while (s.length > 1 && s[0] === 0) s = s.slice(1);
-
-    return concat(encodeString(r), encodeString(s));
+    return concat(toSSHMPInt(r), toSSHMPInt(s));
   }
 
   /**

@@ -2,7 +2,8 @@ import { normalizeAIBaseUrl } from '../../ai-endpoint';
 import { resolveAIModelBudgets, type AIModelBudgets } from '../../ai-model-policy';
 import { normalizeResponseDiagnostics, type ResponseDiagnostics } from '../../agent-response-diagnostics';
 import { providerError, retryAfterMs } from './responses-errors';
-import { estimateTokens } from './context-limits';
+import { resolveResponsesProviderHeaders } from './responses-provider-presets';
+import { bytes, estimateTokensFromBytes, MAX_CONTEXT_BYTES } from './context-limits';
 import { validateBaseUrlWithDNS } from './ssrf';
 import type { AIConfig, ModelResponse, ResponseFunctionCall, ResponseInput, ResponseOutput, ResponseUsage, ToolDefinition } from './types';
 
@@ -266,7 +267,7 @@ export class ResponsesClient {
   private unsupported = new Set<string>();
   private budgets: AIModelBudgets;
 
-  constructor(private readonly config: AIConfig) {
+  constructor(private readonly config: AIConfig, private readonly conversationId?: string) {
     try {
       this.baseUrl = normalizeAIBaseUrl(config.base_url);
     } catch {
@@ -282,10 +283,12 @@ export class ResponsesClient {
     }
     // Explicit allowlist: storage/chaining overrides can never be smuggled by a caller.
     const payload: Record<string, unknown> = {
-      model: this.config.model, store: false, input: request.input,
+      model: this.config.model, input: request.input,
       instructions: request.instructions, stream: request.stream,
       max_output_tokens: Math.min(request.max_output_tokens, this.budgets.max_output_tokens),
     };
+    // Keep store:false when the provider understands it. Omit the field if it rejects it; never flip to true.
+    if (!this.unsupported.has('store')) payload.store = false;
     if (!this.unsupported.has('truncation')) payload.truncation = 'disabled'; // API default is disabled.
     if (!this.unsupported.has('include')) payload.include = ['reasoning.encrypted_content'];
     if (request.prompt_cache_key && !this.unsupported.has('prompt_cache_key')) {
@@ -315,19 +318,28 @@ export class ResponsesClient {
     if (parameter === 'tools.strict') return Boolean(payload.tools);
     if (parameter === 'text.format') return Boolean(payload.text);
     if (parameter === 'reasoning' || parameter === 'reasoning.effort') return Boolean(payload.reasoning);
-    return ['prompt_cache_key', 'truncation', 'parallel_tool_calls', 'tool_choice', 'include'].includes(parameter) &&
+    return ['store', 'prompt_cache_key', 'truncation', 'parallel_tool_calls', 'tool_choice', 'include'].includes(parameter) &&
       Object.hasOwn(payload, parameter);
   }
 
-  private withinBudget(payload: Record<string, unknown>): boolean {
-    const bodyBytes = new TextEncoder().encode(JSON.stringify(payload)).length;
-    const estimatedInputTokens = estimateTokens(payload);
-    return bodyBytes <= 2 * 1024 * 1024 &&
-      estimatedInputTokens + Number(payload.max_output_tokens) + 512 < this.budgets.context_window;
+  private withinBudget(body: string, outputTokens: unknown): boolean {
+    const bodyBytes = bytes(body);
+    return bodyBytes <= MAX_CONTEXT_BYTES &&
+      estimateTokensFromBytes(bodyBytes) + Number(outputTokens) + 512 < this.budgets.context_window;
   }
 
   /** Same serialized-body budget used by create(), for atomic checkpoint preflight. */
-  canFit(request: ResponseRequest): boolean { return this.withinBudget(this.payload(request)); }
+  canFit(request: ResponseRequest): boolean {
+    const payload = this.payload(request);
+    return this.withinBudget(JSON.stringify(payload), payload.max_output_tokens);
+  }
+
+  /** One-shot shrink after the provider reports the previous window was too large. */
+  narrowContextWindow(contextWindow: number): void {
+    if (contextWindow < this.budgets.context_window && contextWindow > this.budgets.max_output_tokens) {
+      this.budgets = { ...this.budgets, context_window: contextWindow };
+    }
+  }
 
   async create(request: ResponseRequest, signal: AbortSignal, onText?: (delta: string) => void): Promise<ModelResponse> {
     let requestId = crypto.randomUUID();
@@ -337,6 +349,9 @@ export class ResponsesClient {
       const address = await validateBaseUrlWithDNS(this.baseUrl);
       signal.throwIfAborted();
       if (!address.valid) throw new ResponsesError('responses_address');
+      const purpose = request.purpose ?? 'main';
+      const providerHeaders = resolveResponsesProviderHeaders(this.baseUrl,
+        purpose === 'main' ? this.conversationId : undefined);
       let transientRetries = 0;
       let compatibilityRetries = 0;
       for (;;) {
@@ -345,13 +360,13 @@ export class ResponsesClient {
         const payload = this.payload(request);
         const body = JSON.stringify(payload);
         // UTF-8 bytes are a conservative estimate, not a model-specific tokenizer.
-        if (!this.withinBudget(payload)) {
+        if (!this.withinBudget(body, payload.max_output_tokens)) {
           throw new ResponsesError('responses_budget');
         }
         const response = await fetch(`${this.baseUrl}/responses`, {
           method: 'POST', redirect: 'manual', signal,
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.config.api_key}`,
-            'Idempotency-Key': requestId }, body,
+          headers: { ...providerHeaders, 'Content-Type': 'application/json',
+            Authorization: `Bearer ${this.config.api_key}`, 'Idempotency-Key': requestId }, body,
         });
         if (response.status >= 300 && response.status < 400) {
           void response.body?.cancel();

@@ -36,7 +36,7 @@ describe('AgentCore Responses delivery and context', () => {
   });
 
   it('replays complete native history statelessly while keeping instructions/tools stable', async () => {
-    const { agent, exec, terminal } = setup();
+    const { agent, frames, exec, terminal } = setup();
     terminal.appendOutput('terminal unchanged');
     const requests: any[] = [];
     const mock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
@@ -44,6 +44,7 @@ describe('AgentCore Responses delivery and context', () => {
       return requests.length === 1 ? reply('resp_1', '先检查内存。', [functionCall()], body) : reply('resp_2', '内存正常。', [], body);
     });
     await agent.handleAgentStart('1', '检查内存');
+    expect(frames.find(frame => frame.subType === 'stream_end')?.content).toBe('内存正常。');
     expect(exec).toHaveBeenCalledWith('free -m', 10000, expect.any(AbortSignal));
     expect(mock).toHaveBeenCalledTimes(2);
     expect(requests[0]).not.toHaveProperty('messages');
@@ -84,7 +85,7 @@ describe('AgentCore Responses delivery and context', () => {
   });
 
   it('applies model budgets and requires a fresh chat when they change', async () => {
-    const config = { ...aiConfig, context_window: 32_768, max_output_tokens: 2048 };
+    const config = { ...aiConfig, context_window: 32_768, max_output_tokens: 2048, budget_source: 'provider' as const };
     const { agent, frames } = setup({ aiConfig: config });
     const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(reply('resp_budget'));
     await agent.handleAgentStart('1', 'Inspect');
@@ -96,7 +97,7 @@ describe('AgentCore Responses delivery and context', () => {
   });
 
   it('compacts with summarization at budget boundary and preserves tool history on continuation error', async () => {
-    const { agent, frames } = setup();
+    const { agent, frames } = setup({ aiConfig: { ...aiConfig, context_window: 64_000, budget_source: 'provider' as const } });
     seedOlderHistory(agent);
     let requests = 0;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
@@ -224,7 +225,7 @@ describe('AgentCore Responses delivery and context', () => {
   });
 
   it('uses application-level compaction at the budget boundary without orphan outputs', async () => {
-    const { agent } = setup();
+    const { agent } = setup({ aiConfig: { ...aiConfig, context_window: 64_000, budget_source: 'provider' as const } });
     seedOlderHistory(agent);
     const requests: any[] = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {

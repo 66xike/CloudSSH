@@ -1,27 +1,71 @@
 // AI Config panel — BYOK settings for LLM API
 
 import { normalizeAIBaseUrl } from '../../src/ai-endpoint';
-import { resolveAIModelBudgets } from '../../src/ai-model-policy';
+import { type AIModelBudgets } from '../../src/ai-model-policy';
 import { responseErrorMessage } from './agent/response-errors';
 import { t, translateDocument } from './i18n';
+
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+async function readAiJson(response: Response): Promise<Record<string, unknown>> {
+  if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400) ||
+      response.headers.get('Content-Type')?.includes('text/html')) {
+    throw new Error(t('api.htmlResponse'));
+  }
+  const data: unknown = await response.json().catch(error => {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  });
+  if (!isJsonObject(data)) throw new Error(t('api.invalidResponse', { status: String(response.status) }));
+  return data;
+}
+
+function aiError(data: Record<string, unknown>): string {
+  if (typeof data.code === 'string') return responseErrorMessage(data.code);
+  return typeof data.error === 'string' && data.error ? data.error : t('api.requestFailed');
+}
 
 export class AIConfigPanel {
   private modalEl: HTMLElement | null = null;
   private hasConfiguredKey = false;
   private savedBaseUrl = '';
-  private loadedModels: string[] = [];
+  private savedModel: string | null = null;
+  private generation = 0;
+  private loadingConfig = false;
+  private savingConfig = false;
+  private loadingModels = false;
+  private loadedModels: Array<{ id: string } & Partial<AIModelBudgets>> = [];
   private isDropdownOpen = false;
   private outsideClickListener: ((e: MouseEvent) => void) | null = null;
 
   show(): void {
     if (!this.modalEl) this.render();
+    const generation = ++this.generation;
+    this.setConfigLoading(true);
+    this.savingConfig = false;
+    this.loadingModels = false;
+    this.savedModel = null;
     this.closeDropdown();
+    this.clearStatus();
+    this.modalEl!.querySelectorAll<HTMLInputElement>('#ai-base-url, #ai-model, #ai-api-key')
+      .forEach(input => { input.value = ''; });
+    const hint = this.modalEl!.querySelector<HTMLElement>('#ai-key-hint');
+    if (hint) delete hint.dataset.last4;
+    this.modalEl!.querySelector('#ai-fetch-status')?.classList.add('hidden');
+    this.updateKeyHint();
+    this.updateClearButtonVisibility();
+    this.syncSaveButton();
     this.modalEl!.classList.remove('hidden');
-    void this.loadConfig();
+    void this.loadConfig(generation);
   }
 
   hide(): void {
+    this.generation++;
     this.closeDropdown();
+    const key = this.modalEl?.querySelector<HTMLInputElement>('#ai-api-key');
+    if (key) key.value = '';
     this.modalEl?.classList.add('hidden');
   }
 
@@ -29,19 +73,20 @@ export class AIConfigPanel {
     this.modalEl = document.createElement('div');
     this.modalEl.id = 'ai-config-modal';
     this.modalEl.className =
-      'responsive-modal hidden fixed inset-0 z-[100] flex items-center justify-center';
+      'app-modal responsive-modal hidden fixed inset-0 z-[100] flex items-center justify-center';
+    this.modalEl.setAttribute('role', 'dialog');
+    this.modalEl.setAttribute('aria-modal', 'true');
+    this.modalEl.setAttribute('aria-labelledby', 'ai-modal-title');
     // Static markup and trusted bundled i18n only; user config is assigned through input.value.
-    // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
     this.modalEl.innerHTML = `
       <div class="modal-overlay absolute inset-0" id="ai-modal-backdrop"></div>
-      <div class="responsive-modal-panel cyber-box p-6 shadow-2xl relative z-10 w-full max-w-md sm:max-w-lg mx-4">
-        <div class="theme-accent-line absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-transparent via-[var(--accent-secondary)] to-transparent opacity-50"></div>
-        <div class="flex items-center justify-between mb-6 pb-4 border-b border-dim">
-          <span class="text-xs font-bold tracking-[0.1em] text-[var(--accent-secondary)]" data-i18n="aiConfig.title">AI Agent 设置</span>
-          <button id="ai-modal-close-btn" class="panel-close-btn" data-i18n-aria-label="common.close" aria-label="关闭" type="button">
-            <span class="material-symbols-outlined">close</span>
+      <div class="app-modal__panel app-modal__inset responsive-modal-panel z-10 w-full max-w-md sm:max-w-lg mx-4">
+        <header class="app-modal__header mb-6">
+          <h2 id="ai-modal-title" class="app-modal__title" data-i18n="aiConfig.title">AI Agent 设置</h2>
+          <button id="ai-modal-close-btn" class="app-modal__close" data-i18n-aria-label="common.close" aria-label="关闭" type="button">
+            <span class="material-symbols-outlined" aria-hidden="true">close</span>
           </button>
-        </div>
+        </header>
         <form id="ai-config-form" class="space-y-4">
           <div>
             <label class="block text-xs font-bold tracking-[0.1em] text-muted mb-2" data-i18n="aiConfig.baseUrl">接口地址</label>
@@ -55,9 +100,9 @@ export class AIConfigPanel {
             <label class="block text-xs font-bold tracking-[0.1em] text-muted mb-2" data-i18n="aiConfig.apiKey">API 密钥</label>
             <div class="flex items-center">
               <span class="material-symbols-outlined text-muted mr-2" style="font-size:16px;">key</span>
-              <input id="ai-api-key" class="terminal-input text-[13px]" placeholder="sk-..." type="password">
+              <input id="ai-api-key" class="terminal-input text-[13px]" placeholder="sk-..." type="password" autocomplete="new-password" spellcheck="false">
             </div>
-            <div id="ai-key-hint" class="text-[10px] text-muted opacity-60 mt-1" data-i18n="aiConfig.keyUnchanged">留空表示不修改现有密钥</div>
+            <div id="ai-key-hint" class="hidden"></div>
           </div>
           <div>
             <label class="block text-xs font-bold tracking-[0.1em] text-muted mb-2" data-i18n="aiConfig.model">模型</label>
@@ -67,7 +112,7 @@ export class AIConfigPanel {
                   <input
                     id="ai-model"
                     class="terminal-input w-full text-[13px] pr-14 font-mono"
-                    placeholder="gpt-4o-mini"
+                    placeholder="gpt-6-luna"
                     type="text"
                     required
                     autocomplete="off"
@@ -116,20 +161,6 @@ export class AIConfigPanel {
             <div id="ai-fetch-status" class="text-[10px] mt-1 hidden"></div>
             <div class="text-[10px] text-muted mt-1" data-i18n="aiConfig.modelDiscoveryHint">${t('aiConfig.modelDiscoveryHint')}</div>
           </div>
-          <details class="text-xs text-muted">
-            <summary class="cursor-pointer" data-i18n="aiConfig.budgets"></summary>
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3">
-              <div>
-                <label for="ai-context-window" class="block mb-2" data-i18n="aiConfig.contextWindow"></label>
-                <input id="ai-context-window" type="number" min="8192" max="1000000" step="1" placeholder="64000" class="terminal-input text-[13px]" aria-describedby="ai-budget-hint">
-              </div>
-              <div>
-                <label for="ai-max-output-tokens" class="block mb-2" data-i18n="aiConfig.maxOutputTokens"></label>
-                <input id="ai-max-output-tokens" type="number" min="256" max="128000" step="1" placeholder="8192" class="terminal-input text-[13px]" aria-describedby="ai-budget-hint">
-              </div>
-            </div>
-            <p id="ai-budget-hint" class="text-[10px] mt-2" data-i18n="aiConfig.budgetHint"></p>
-          </details>
           <div class="pt-2 space-y-2">
             <div id="ai-config-error" class="text-[var(--error)] text-[11px] hidden"></div>
             <div id="ai-config-success" class="text-[var(--accent)] text-[11px] hidden"></div>
@@ -151,6 +182,12 @@ export class AIConfigPanel {
       .querySelector('#ai-fetch-models-btn')
       ?.addEventListener('click', () => this.fetchModels());
     this.modalEl.querySelector('#ai-save-btn')?.addEventListener('click', () => this.saveConfig());
+    const form = this.modalEl.querySelector('#ai-config-form');
+    for (const event of ['input', 'change']) form?.addEventListener(event, () => this.syncSaveButton());
+    form?.addEventListener('submit', (event) => {
+      event.preventDefault();
+      void this.saveConfig();
+    });
 
     this.setupComboboxEvents();
   }
@@ -194,6 +231,7 @@ export class AIConfigPanel {
       if (inputEl) {
         inputEl.value = '';
         this.updateClearButtonVisibility();
+        this.syncSaveButton();
         this.clearStatus();
         inputEl.focus();
         if (this.loadedModels.length > 0) {
@@ -211,6 +249,7 @@ export class AIConfigPanel {
       }
     });
 
+    this.modalEl?.querySelector('#ai-api-key')?.addEventListener('input', () => this.updateKeyHint());
     baseUrlEl?.addEventListener('input', () => {
       // 接口地址发生变更时重置已缓存的模型列表，避免服务商混淆
       this.loadedModels = [];
@@ -231,20 +270,22 @@ export class AIConfigPanel {
   private updateKeyHint(): void {
     const baseUrlEl = this.modalEl?.querySelector('#ai-base-url') as HTMLInputElement | null;
     const apiKeyEl = this.modalEl?.querySelector('#ai-api-key') as HTMLInputElement | null;
-    const hintEl = this.modalEl?.querySelector('#ai-key-hint');
+    const hintEl = this.modalEl?.querySelector<HTMLElement>('#ai-key-hint');
     if (!hintEl) return;
 
     const currentBaseUrl = baseUrlEl?.value.trim() || '';
     const hasApiKeyInput = Boolean(apiKeyEl?.value.trim());
 
-    if (this.hasConfiguredKey && this.savedBaseUrl && !hasApiKeyInput) {
+    if (!this.loadingConfig && this.hasConfiguredKey && this.savedBaseUrl && !hasApiKeyInput) {
       if (!this.isSameBaseUrl(currentBaseUrl, this.savedBaseUrl)) {
         hintEl.textContent = t('aiConfig.urlChangedKeyRequired');
         hintEl.className = 'text-[10px] text-[var(--accent-secondary)] mt-1';
         return;
       }
     }
-    hintEl.className = 'text-[10px] text-muted opacity-60 mt-1';
+    const last4 = hintEl.dataset.last4;
+    hintEl.textContent = last4 ? t('aiConfig.currentKey', { last4 }) : '';
+    hintEl.className = last4 ? 'text-[10px] text-muted opacity-60 mt-1' : 'hidden';
   }
 
   private isSameBaseUrl(urlA: string, urlB: string): boolean {
@@ -312,7 +353,7 @@ export class AIConfigPanel {
     let list = this.loadedModels;
     const trimmed = filterText.trim().toLowerCase();
     if (!forceFull && trimmed) {
-      list = this.loadedModels.filter((m) => m.toLowerCase().includes(trimmed));
+      list = this.loadedModels.filter((m) => m.id.toLowerCase().includes(trimmed));
     }
 
     if (list.length === 0) {
@@ -326,9 +367,9 @@ export class AIConfigPanel {
     const currentVal = inputEl?.value.trim() || '';
     let selectedEl: HTMLElement | null = null;
 
-    for (const modelId of list) {
-      const isSelected = modelId === currentVal;
-      const itemEl = this.createOptionElement(modelId, isSelected, inputEl);
+    for (const model of list) {
+      const isSelected = model.id === currentVal;
+      const itemEl = this.createOptionElement(model.id, isSelected, inputEl);
       if (isSelected) {
         selectedEl = itemEl;
       }
@@ -372,6 +413,7 @@ export class AIConfigPanel {
       if (inputEl) {
         inputEl.value = modelId;
         this.updateClearButtonVisibility();
+        this.syncSaveButton();
         this.clearStatus();
         inputEl.focus();
       }
@@ -388,35 +430,72 @@ export class AIConfigPanel {
     successEl?.classList.add('hidden');
   }
 
-  private async loadConfig(): Promise<void> {
+  private readDraft() {
+    const value = (id: string) => this.modalEl?.querySelector<HTMLInputElement>(id)?.value.trim() ?? '';
+    return { baseUrl: value('#ai-base-url'), model: value('#ai-model'), apiKey: value('#ai-api-key') };
+  }
+
+  private hasChanges({ baseUrl, model, apiKey } = this.readDraft()): boolean {
+    return this.savedModel === null || model !== this.savedModel || !!apiKey ||
+      !this.isSameBaseUrl(baseUrl, this.savedBaseUrl);
+  }
+
+  private syncSaveButton(): void {
+    const button = this.modalEl?.querySelector<HTMLButtonElement>('#ai-save-btn');
+    if (button) button.disabled = this.loadingConfig || this.savingConfig || !this.hasChanges();
+  }
+
+  private setConfigLoading(loading: boolean): void {
+    this.loadingConfig = loading;
+    this.modalEl?.querySelectorAll<HTMLButtonElement>('#ai-fetch-models-btn, #ai-model-dropdown-btn')
+      .forEach(button => { button.disabled = loading; });
+    this.syncSaveButton();
+  }
+
+  private async loadConfig(generation: number): Promise<void> {
     try {
-      const res = await fetch('/api/ai/config');
-      if (res.ok) {
-        const data = (await res.json()) as any;
-        if (data.configured) {
-          const baseUrlEl = this.modalEl?.querySelector('#ai-base-url') as HTMLInputElement;
-          const modelEl = this.modalEl?.querySelector('#ai-model') as HTMLInputElement;
-          const hintEl = this.modalEl?.querySelector('#ai-key-hint');
-          if (baseUrlEl) baseUrlEl.value = data.base_url || '';
-          if (modelEl) modelEl.value = data.model || '';
-          const contextEl = this.modalEl?.querySelector('#ai-context-window') as HTMLInputElement;
-          const outputEl = this.modalEl?.querySelector('#ai-max-output-tokens') as HTMLInputElement;
-          if (contextEl) contextEl.value = data.context_window == null ? '' : String(data.context_window);
-          if (outputEl) outputEl.value = data.max_output_tokens == null ? '' : String(data.max_output_tokens);
-          this.savedBaseUrl = data.base_url || '';
-          this.hasConfiguredKey = Boolean(data.api_key_last4);
-          if (hintEl && data.api_key_last4) {
-            hintEl.textContent = t('aiConfig.currentKey', { last4: data.api_key_last4 });
-          }
-          this.updateClearButtonVisibility();
-        }
+      const res = await fetch('/api/ai/config', { cache: 'no-store', redirect: 'manual', signal: AbortSignal.timeout(10_000) });
+      if (!res.ok) throw new Error('config_load_failed');
+      const data = await readAiJson(res);
+      if (generation !== this.generation) return;
+      if (data.configured !== true || typeof data.base_url !== 'string' || typeof data.model !== 'string') {
+        this.clearSavedConfig();
+        return;
       }
+      const baseUrlEl = this.modalEl?.querySelector<HTMLInputElement>('#ai-base-url');
+      const modelEl = this.modalEl?.querySelector<HTMLInputElement>('#ai-model');
+      const hintEl = this.modalEl?.querySelector<HTMLElement>('#ai-key-hint');
+      const baseUrl = data.base_url;
+      if (!this.isSameBaseUrl(this.savedBaseUrl, baseUrl)) this.loadedModels = [];
+      this.savedBaseUrl = baseUrl;
+      if (baseUrlEl) baseUrlEl.value = baseUrl;
+      if (modelEl) modelEl.value = data.model;
+      this.savedModel = data.model.trim();
+      const last4 = typeof data.api_key_last4 === 'string' ? data.api_key_last4.slice(-4) : '';
+      this.hasConfiguredKey = Boolean(last4);
+      if (hintEl) hintEl.dataset.last4 = last4;
+      this.updateKeyHint();
+      this.updateClearButtonVisibility();
     } catch {
-      /* AI 配置加载为可选功能，解析失败保持默认即可 */
+      if (generation === this.generation) this.clearSavedConfig();
+    } finally {
+      if (generation === this.generation) this.setConfigLoading(false);
     }
   }
 
+  private clearSavedConfig(): void {
+    this.savedBaseUrl = '';
+    this.savedModel = null;
+    this.hasConfiguredKey = false;
+    this.loadedModels = [];
+    const hintEl = this.modalEl?.querySelector<HTMLElement>('#ai-key-hint');
+    if (hintEl) delete hintEl.dataset.last4;
+    this.updateKeyHint();
+  }
+
   private async fetchModels(): Promise<void> {
+    if (this.loadingConfig || this.loadingModels) return;
+    const generation = this.generation;
     const baseUrlEl = this.modalEl?.querySelector('#ai-base-url') as HTMLInputElement;
     const apiKeyEl = this.modalEl?.querySelector('#ai-api-key') as HTMLInputElement;
     const modelEl = this.modalEl?.querySelector('#ai-model') as HTMLInputElement;
@@ -448,6 +527,7 @@ export class AIConfigPanel {
       }
     }
 
+    this.loadingModels = true;
     if (fetchBtn) fetchBtn.disabled = true;
     this.showFetchStatus(t('aiConfig.loadingModels'));
 
@@ -459,26 +539,34 @@ export class AIConfigPanel {
 
       const res = await fetch('/api/ai/models', {
         method: 'POST',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(20_000),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
 
-      const data = (await res.json()) as any;
+      const data = await readAiJson(res);
+      if (generation !== this.generation || !this.isSameBaseUrl(this.readDraft().baseUrl, root)) return;
 
-      if (data.error) {
-        this.showFetchStatus(data.code ? responseErrorMessage(data.code) : data.error, true);
+      if (!res.ok || typeof data.error === 'string') {
+        this.showFetchStatus(aiError(data), true);
         return;
       }
 
-      if (data.fallback && data.models?.length === 0) {
-        const reason = data.reason ? ` (${data.reason})` : '';
+      if (!Array.isArray(data.models)) throw new Error(t('api.invalidResponse', { status: String(res.status) }));
+      const models: unknown[] = data.models;
+      if (data.fallback === true && models.length === 0) {
+        const reason = typeof data.reason === 'string' && data.reason ? ` (${data.reason})` : '';
         this.showFetchStatus(t('aiConfig.manualModel', { reason }), false);
         return;
       }
 
-      const models: Array<{ id: string }> = data.models || [];
-      const modelIds = models.map((m) => m.id);
-      this.loadedModels = modelIds;
+      this.loadedModels = models.flatMap(model => isJsonObject(model) && typeof model.id === 'string' && model.id
+        ? [{ id: model.id,
+            context_window: typeof model.context_window === 'number' ? model.context_window : undefined,
+            max_output_tokens: typeof model.max_output_tokens === 'number' ? model.max_output_tokens : undefined }]
+        : []);
+      const modelIds = this.loadedModels.map(model => model.id);
 
       if (modelIds.length > 0) {
         const currentVal = modelEl?.value.trim() || '';
@@ -487,6 +575,7 @@ export class AIConfigPanel {
           if (modelEl) modelEl.value = '';
         }
         this.updateClearButtonVisibility();
+        this.syncSaveButton();
         this.showFetchStatus(t('aiConfig.modelsLoaded', { count: modelIds.length }), false);
         // 拉取成功后自动展开全量模型下拉菜单，并将焦点移到输入框
         this.openDropdown(true);
@@ -495,14 +584,17 @@ export class AIConfigPanel {
         this.showFetchStatus(t('aiConfig.modelsLoaded', { count: 0 }), false);
       }
     } catch (e) {
-      this.showFetchStatus(
+      if (generation === this.generation && this.isSameBaseUrl(this.readDraft().baseUrl, root)) this.showFetchStatus(
         t('aiConfig.loadFailed', {
           message: e instanceof Error ? e.message : t('aiConfig.networkError'),
         }),
         true
       );
     } finally {
-      if (fetchBtn) fetchBtn.disabled = false;
+      if (generation === this.generation) {
+        this.loadingModels = false;
+        if (fetchBtn) fetchBtn.disabled = false;
+      }
     }
   }
 
@@ -515,13 +607,12 @@ export class AIConfigPanel {
   }
 
   private async saveConfig(): Promise<void> {
-    const baseUrlEl = this.modalEl?.querySelector('#ai-base-url') as HTMLInputElement | null;
-    const apiKeyEl = this.modalEl?.querySelector('#ai-api-key') as HTMLInputElement | null;
-    const modelEl = this.modalEl?.querySelector('#ai-model') as HTMLInputElement | null;
-
-    let baseUrl = baseUrlEl?.value.trim() || '';
-    const apiKey = apiKeyEl?.value.trim() || '';
-    const model = modelEl?.value.trim() || '';
+    const draft = this.readDraft();
+    if (this.loadingConfig || this.savingConfig || !this.hasChanges(draft)) return;
+    const generation = this.generation;
+    const apiKeyEl = this.modalEl?.querySelector<HTMLInputElement>('#ai-api-key');
+    const { model, apiKey } = draft;
+    let { baseUrl } = draft;
 
     const errorEl = this.modalEl?.querySelector('#ai-config-error') as HTMLElement;
     const successEl = this.modalEl?.querySelector('#ai-config-success') as HTMLElement;
@@ -547,52 +638,55 @@ export class AIConfigPanel {
       return;
     }
 
-    const contextEl = this.modalEl?.querySelector('#ai-context-window') as HTMLInputElement;
-    const outputEl = this.modalEl?.querySelector('#ai-max-output-tokens') as HTMLInputElement;
-    const budgets = {
-      context_window: contextEl.value === '' ? null : contextEl.valueAsNumber,
-      max_output_tokens: outputEl.value === '' ? null : outputEl.valueAsNumber,
-    };
-    try { resolveAIModelBudgets(budgets); }
-    catch {
-      if (errorEl) { errorEl.textContent = responseErrorMessage('responses_limits'); errorEl.classList.remove('hidden'); }
-      return;
-    }
+    const matched = this.loadedModels.find(item => item.id === model);
+    this.savingConfig = true;
+    this.syncSaveButton();
     try {
       const body: { base_url: string; model: string; api_key?: string;
-        context_window: number | null; max_output_tokens: number | null } = {
+        provider_context_window?: number; provider_max_output_tokens?: number } = {
         base_url: baseUrl,
         model,
-        ...budgets,
       };
+      if (typeof matched?.context_window === 'number') body.provider_context_window = matched.context_window;
+      if (typeof matched?.max_output_tokens === 'number') body.provider_max_output_tokens = matched.max_output_tokens;
       if (apiKey) body.api_key = apiKey;
 
       const res = await fetch('/api/ai/config', {
         method: 'PUT',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(10_000),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
 
-      if (res.ok) {
+      const data = await readAiJson(res);
+      if (generation !== this.generation) return;
+      if (res.ok && data.success === true) {
         this.hasConfiguredKey = true;
         this.savedBaseUrl = baseUrl;
-        if (apiKeyEl) apiKeyEl.value = '';
+        this.savedModel = model;
+        const hintEl = this.modalEl?.querySelector<HTMLElement>('#ai-key-hint');
+        if (hintEl && apiKey) hintEl.dataset.last4 = apiKey.slice(-4);
+        if (apiKeyEl?.value.trim() === apiKey) apiKeyEl.value = '';
+        this.updateKeyHint();
         if (successEl) {
           successEl.textContent = t('aiConfig.saved');
           successEl.classList.remove('hidden');
         }
-        setTimeout(() => this.hide(), 1500);
-      } else {
-        const data = (await res.json()) as any;
-        if (errorEl) {
-          errorEl.textContent = data.code ? responseErrorMessage(data.code) : data.error || t('feedback.danger');
-          errorEl.classList.remove('hidden');
-        }
-      }
-    } catch {
-      if (errorEl) {
-        errorEl.textContent = t('aiConfig.networkError');
+        setTimeout(() => { if (generation === this.generation && !this.hasChanges()) this.hide(); }, 1500);
+      } else if (errorEl) {
+        errorEl.textContent = aiError(data);
         errorEl.classList.remove('hidden');
+      }
+    } catch (error) {
+      if (generation === this.generation && errorEl) {
+        errorEl.textContent = error instanceof Error ? error.message : t('aiConfig.networkError');
+        errorEl.classList.remove('hidden');
+      }
+    } finally {
+      if (generation === this.generation) {
+        this.savingConfig = false;
+        this.syncSaveButton();
       }
     }
   }

@@ -1,5 +1,12 @@
 // Agent panel UI — right sidebar for AI Agent interaction
 
+import {
+  boundAgentUtf8,
+  buildAgentResumeContext,
+  isAgentSessionState,
+  type AgentResumeContextMessage,
+  type AgentSessionState,
+} from '../../../src/agent-session-state';
 import DOMPurify from 'dompurify';
 import { marked, type Tokens } from 'marked';
 import {
@@ -11,6 +18,8 @@ import {
   type UnifiedServerMemory,
 } from '../../../src/server-memory-schema';
 import { copyTextToClipboard } from '../clipboard';
+import { assistantIconMarkup, createAssistantIcon } from '../assistant-icons';
+import '../assistant-ui.css';
 import { attachDrawerSwipeToClose } from '../drawer-swipe';
 import { getLocale, onLocaleChange, t, translateDocument } from '../i18n';
 import { confirmAction, notify } from '../ui-feedback';
@@ -32,6 +41,8 @@ interface TerminalFillTarget {
 }
 
 // Configure marked once at module load: GFM enabled, custom renderer for theme-aware styling
+let inlineLinkDepth = 0;
+
 marked.use({
   gfm: true,
   renderer: {
@@ -52,13 +63,23 @@ marked.use({
     codespan({ text }: Tokens.Codespan) {
       return `<code class="agent-md-inline-code">${escapeHtml(text)}</code>`;
     },
-    link({ href, title, text }: Tokens.Link) {
+    link({ href, title, tokens }: Tokens.Link) {
       const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
-      return `<a href="${escapeHtml(href)}"${titleAttr} target="_blank" rel="noopener noreferrer" class="agent-md-link">${text}</a>`;
+      inlineLinkDepth++;
+      try {
+        return `<a href="${escapeHtml(href)}"${titleAttr} target="_blank" rel="noopener noreferrer" class="agent-md-link">${this.parser.parseInline(tokens)}</a>`;
+      } finally {
+        inlineLinkDepth--;
+      }
     },
     image({ href, title, text }: Tokens.Image) {
+      const label = escapeHtml(text || title || href);
+      if (inlineLinkDepth > 0) return label;
       const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
-      return `<img src="${escapeHtml(href)}"${titleAttr} alt="${escapeHtml(text)}" class="agent-md-img" loading="lazy">`;
+      return `<a href="${escapeHtml(href)}"${titleAttr} target="_blank" rel="noopener noreferrer" class="agent-md-link">${label}</a>`;
+    },
+    html({ text }: Tokens.HTML | Tokens.Tag) {
+      return escapeHtml(text);
     },
   },
 });
@@ -72,8 +93,21 @@ function escapeHtml(text: string): string {
     .replace(/"/g, '&quot;');
 }
 
+export interface AgentReconnectCarryover {
+  githubId?: number;
+  serverId?: number;
+  messages: AgentResumeContextMessage[];
+  wasInterrupted: boolean;
+  interruptedSteps: string[];
+  partialResponse: string;
+  wasVisible: boolean;
+  unsentInput?: string;
+  pendingTerminalSelection?: TerminalSelectionContext | null;
+}
+
 /** 30 分钟断点续接窗口（与服务端 CONSECUTIVE_TASK_WINDOW_MS 连续任务合并窗口严格对齐） */
 const SESSION_DRAFT_TTL_MS = 30 * 60 * 1000;
+const SECRET_MASK = '••••••••••••••••';
 
 export class AgentPanel {
   private panelEl: HTMLElement | null = null;
@@ -86,13 +120,26 @@ export class AgentPanel {
   private beforeShowHandler: (() => void) | null = null;
   private isAgentRunning: boolean = false;
   private activeRequestId: string | null = null;
+  private activeRunId: number | null = null;
+  private connection: 'online' | 'reconnecting' | 'syncing' | 'sync_failed' = 'online';
+  private syncId: string | null = null;
+  private syncTimer: ReturnType<typeof setTimeout> | null = null;
+  private isStopping = false;
+  private completedTextId = 0;
+  private streamingTextId = 0;
+  private endedRunId: number | null = null;
+  private lastSubmittedText = '';
+  private recoveredConfirmation: AgentSessionState['confirmation'] | null = null;
   private isWaitingConfirmation: boolean = false;
   private wsSend: ((data: string) => void) | null = null;
   private getTerminalFillTarget: (() => TerminalFillTarget) | null = null;
   private fillTerminalInput: ((command: string) => boolean) | null = null;
   private onLayoutChange?: () => void;
   private streamingEl: HTMLElement | null = null;
-  private streamingText: string = '';
+  private streamingNode: Text | null = null;
+  private scrollFrame: number | null = null;
+  private followMessages = true;
+  private autoScrollTop: number | null = null;
   private thinkingProcessEl: HTMLElement | null = null;
   private thinkingStepsEl: HTMLElement | null = null;
   private thinkingCurrentEl: HTMLElement | null = null;
@@ -119,6 +166,7 @@ export class AgentPanel {
   private isMemoryDrawerOpen: boolean = false;
   private activeMemoryTab: 'workLog' | 'knowledge' = 'workLog';
   private unifiedMemory: UnifiedServerMemory = { workLogs: [], knowledge: [] };
+  private memoryRequestId = 0;
   private isBatchMode: boolean = false;
   private selectedKnowledgeIds: Set<number> = new Set();
   private collapsedDateGroups: Set<string> = new Set(['older']);
@@ -136,17 +184,20 @@ export class AgentPanel {
   private memoryBatchDeleteBtn: HTMLButtonElement | null = null;
   private revealedSecretIds: Set<number> = new Set();
   private hasConfirmedSession: boolean = false;
-  private sessionMessages: Array<{
-    role: string;
-    content: string;
-    hasTerminalSelection?: boolean;
-  }> = [];
+  private restoredUserCount: number = 0;
+  private needsResumeContext: boolean = false;
+  private pendingResumeInterrupted: boolean = false;
+  private pendingResumeSteps: string[] = [];
+  private pendingPartialResponse: string = '';
+  private lastRunInterrupted: boolean = false;
+  private sessionMessages: AgentResumeContextMessage[] = [];
 
   constructor(
     private parentEl: HTMLElement = document.body,
     private isLoggedIn: boolean = false,
     private serverId?: number,
-    private readonly githubId?: number
+    private readonly githubId?: number,
+    private initialCarryover: AgentReconnectCarryover | null = null
   ) {
     try {
       const savedMode = localStorage.getItem(AGENT_MODE_STORAGE_KEY);
@@ -202,11 +253,22 @@ export class AgentPanel {
   setServerId(serverId?: number): void {
     const prevServerId = this.serverId;
     this.serverId = serverId;
-    this.revealedSecretIds.clear();
-    this.exitBatchMode();
     if (prevServerId !== serverId) {
+      this.memoryRequestId++;
+      this.revealedSecretIds.clear();
+      this.unifiedMemory = { workLogs: [], knowledge: [] };
+      this.closeAddKnowledgeForm();
+      this.restoredUserCount = 0;
+      this.needsResumeContext = false;
+      this.pendingResumeInterrupted = false;
+      this.pendingResumeSteps = [];
+      this.pendingPartialResponse = '';
+      this.lastRunInterrupted = false;
+      this.setConfirmedSession(false);
       this.loadSessionDraft();
     }
+    this.exitBatchMode();
+    if (prevServerId !== serverId) this.renderMemoryContent();
     if (this.isMemoryDrawerOpen) {
       void this.fetchServerMemory();
     } else if (this.isVisible && this.serverId) {
@@ -226,6 +288,145 @@ export class AgentPanel {
     this.wsSend = fn;
   }
 
+  hasActiveTask(): boolean { return this.isAgentRunning || this.isWaitingConfirmation; }
+
+  private collectInterruptedSnapshot(): { steps: string[]; partial: string } {
+    const liveSteps = this.thinkingAllSteps
+      .map((step) => step.label)
+      .filter((label) => typeof label === 'string' && label.trim().length > 0)
+      .slice(-12);
+    const steps = liveSteps.length > 0 ? liveSteps : this.pendingResumeSteps.slice(-12);
+    const partial = boundAgentUtf8((this.streamingNode?.data ?? '').trim() || this.pendingPartialResponse, 2048);
+    return { steps, partial };
+  }
+
+  exportReconnectCarryover(): AgentReconnectCarryover {
+    const wasInterrupted = this.hasActiveTask() || this.lastRunInterrupted || this.pendingResumeInterrupted;
+    const snapshot = wasInterrupted ? this.collectInterruptedSnapshot() : { steps: [], partial: '' };
+    return {
+      githubId: this.githubId,
+      serverId: this.serverId,
+      messages: this.sessionMessages.slice(-20).map((m) => ({ ...m })),
+      wasInterrupted,
+      interruptedSteps: snapshot.steps,
+      partialResponse: snapshot.partial,
+      wasVisible: this.isVisible,
+      unsentInput: this.inputEl?.value ?? '',
+      pendingTerminalSelection: this.pendingTerminalSelection ? { ...this.pendingTerminalSelection } : null,
+    };
+  }
+
+  private setConfirmedSession(confirmed: boolean): void {
+    this.hasConfirmedSession = confirmed;
+    if (confirmed) {
+      this.needsResumeContext = false;
+      this.pendingResumeInterrupted = false;
+      this.pendingResumeSteps = [];
+      this.pendingPartialResponse = '';
+      this.messagesEl
+        ?.querySelectorAll<HTMLElement>('[data-restored-user="true"] .agent-user-edit-btn')
+        .forEach((btn) => btn.remove());
+    }
+  }
+
+  suspendConnection(): void {
+    if (this.disposed) return;
+    this.clearStateSync();
+    this.connection = 'reconnecting';
+    this.resolvePendingConfirmation(false, false, undefined, false);
+    this.recoveredConfirmation = null;
+    this.clearAutoConfirmTimers();
+    this.updateInputState();
+  }
+
+  resumeConnection(): void {
+    if (this.disposed) return;
+    this.clearAutoConfirmTimers();
+    this.clearStateSync();
+    this.connection = 'syncing';
+    const syncId = crypto.randomUUID();
+    this.syncId = syncId;
+    this.syncTimer = setTimeout(() => {
+      if (this.syncId !== syncId || this.disposed) return;
+      this.clearStateSync();
+      this.connection = 'sync_failed';
+      this.updateInputState();
+    }, 5000);
+    this.updateInputState();
+    this.wsSend?.(JSON.stringify({ type: 'agent_sync', syncId }));
+  }
+
+  private clearStateSync(): void {
+    if (this.syncTimer !== null) clearTimeout(this.syncTimer);
+    this.syncTimer = null;
+    this.syncId = null;
+  }
+
+  private applyAgentState(state: AgentSessionState): void {
+    this.clearStateSync();
+    this.connection = 'online';
+    if (state.requestId !== this.activeRequestId) {
+      this.markLastActiveMessageAborted();
+      this.streamingEl = null;
+      this.streamingNode = null;
+      this.removeThinkingProcess();
+      this.completedTextId = 0;
+      this.streamingTextId = 0;
+      this.endedRunId = null;
+    }
+    this.activeRunId = state.runId;
+    this.activeRequestId = state.requestId;
+    this.isAgentRunning = state.phase !== 'idle';
+    this.isStopping = state.phase === 'stopping';
+    if (state.runId > 0) this.setConfirmedSession(true);
+    this.resolvePendingConfirmation(false, false, undefined, false);
+    this.recoveredConfirmation = null;
+    this.isWaitingConfirmation = false;
+
+    const text = state.messageKey ? t(state.messageKey) : state.text;
+    if (text && state.textId > this.completedTextId) {
+      if (this.streamingEl && this.streamingTextId !== state.textId) this.convertStreamToThoughtStep();
+      if (state.textComplete) {
+        this.handleStreamEnd(text);
+        this.completedTextId = state.textId;
+      } else {
+        if (this.streamingNode) this.streamingNode.data = '';
+        this.handleStreamChunk(text);
+        this.streamingTextId = state.textId;
+      }
+      if (state.textTruncated) notify(t('agent.recoveryTruncated'), { variant: 'warning' });
+    }
+    if (state.phase === 'executing') this.showExecuting(state.tool || 'execute_command', {});
+    else if (state.phase === 'thinking' && state.textComplete) this.showThinking(state.iteration);
+    else if (state.phase === 'idle') {
+      if (this.endedRunId !== state.runId && state.errorCode) {
+        this.showError(responseErrorMessage(state.errorCode, state.errorStatus));
+      }
+      this.endedRunId = state.runId;
+      if (this.streamingEl && state.outcome !== 'completed') this.markLastActiveMessageAborted();
+      this.collapseThinkingProcess();
+      this.lastRunInterrupted = state.outcome !== 'completed';
+      if (state.runId > 0) this.saveSessionDraft(this.lastRunInterrupted);
+    }
+    if (state.phase !== 'idle') {
+      this.lastRunInterrupted = true;
+    }
+    if (state.phase === 'waiting_confirmation' && state.confirmation) {
+      this.recoveredConfirmation = state.confirmation;
+      this.isWaitingConfirmation = true;
+      this.showRecoveredConfirmation();
+    }
+    this.updateInputState();
+  }
+
+  private showRecoveredConfirmation(): void {
+    if (!this.recoveredConfirmation || !this.isVisible || this.connection !== 'online' ||
+      document.getElementById('terminal-section')?.classList.contains('hidden')) return;
+    const pending = this.recoveredConfirmation;
+    this.recoveredConfirmation = null;
+    this.showConfirmDialog(pending.command, pending.reason, pending.confirmationId, true);
+  }
+
   setTerminalFillHandler(
     getTarget: () => TerminalFillTarget,
     fillInput: (command: string) => boolean
@@ -240,17 +441,16 @@ export class AgentPanel {
     this.panelEl = document.createElement('div');
     this.panelEl.id = 'agent-panel';
     this.panelEl.className =
-      'fixed top-0 right-0 h-full z-[85] flex flex-col transition-transform duration-300 ease-in-out shadow-2xl';
+      'assistant-shell fixed top-0 right-0 h-full z-[85] flex flex-col transition-transform duration-300 ease-in-out shadow-2xl';
     this.panelEl.style.transform = 'translateX(100%)';
     this.panelEl.style.display = 'none';
 
-    // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
     this.panelEl.innerHTML = `
-      <div class="flex flex-col w-full h-full bg-[var(--bg)] border-l border-[var(--border)] text-on-surface overflow-hidden relative">
-        <div class="agent-panel-header flex items-center justify-between px-4 h-12 border-b border-[var(--border)] bg-[var(--bg-elevated)] shrink-0">
+      <div class="assistant-panel-surface flex flex-col w-full h-full border-l border-[var(--border)] text-on-surface overflow-hidden relative">
+        <div class="app-modal__header app-modal__header--bar assistant-panel-header agent-panel-header">
           <div class="flex items-center gap-2 min-w-0">
-            <span class="material-symbols-outlined text-[var(--accent-secondary)]" style="font-size: 18px; font-variation-settings: 'FILL' 1;">smart_toy</span>
-            <span class="agent-panel-title text-xs font-bold tracking-[0.1em] text-[var(--accent-secondary)] truncate" data-i18n="agent.title">AI Agent 助手</span>
+            <span class="assistant-panel-icon">${assistantIconMarkup('agent')}</span>
+            <span class="app-modal__title assistant-panel-title agent-panel-title truncate" data-i18n="agent.title">AI Agent 助手</span>
           </div>
           <div class="flex items-center gap-1.5">
             <div id="agent-mode-control" class="agent-mode-segmented" role="radiogroup" aria-label="Agent execution mode" data-active-mode="${this.agentMode}">
@@ -263,17 +463,24 @@ export class AgentPanel {
                 <span class="agent-mode-btn-text" data-i18n="agent.modeAutoShort">${t('agent.modeAutoShort')}</span>
               </button>
             </div>
-            <button id="agent-new-chat-btn" class="agent-header-btn" data-i18n-title="agent.newChat" title="${t('agent.newChat')}" aria-label="${t('agent.newChat')}">
+            <button id="agent-new-chat-btn" class="agent-header-btn assistant-icon-action" data-i18n-title="agent.newChat" title="${t('agent.newChat')}" aria-label="${t('agent.newChat')}">
               <span class="material-symbols-outlined" aria-hidden="true">add</span>
             </button>
-            <button id="agent-memory-btn" class="agent-header-btn" data-i18n-title="agent.memoryTitle" title="工作备忘与记忆" aria-label="工作备忘与记忆">
+            <button id="agent-memory-btn" class="agent-header-btn assistant-icon-action" data-i18n-title="agent.memoryTitle" title="工作备忘与记忆" aria-label="工作备忘与记忆">
               <span class="material-symbols-outlined" aria-hidden="true">history_edu</span>
             </button>
-            <button id="agent-close-btn" class="agent-header-btn agent-close-button" data-i18n-title="agent.backToTerminal" data-i18n-aria-label="agent.backToTerminal" title="返回终端" aria-label="返回终端">
+            <button id="agent-close-btn" class="agent-header-btn assistant-icon-action agent-close-button" data-i18n-title="agent.backToTerminal" data-i18n-aria-label="agent.backToTerminal" title="返回终端" aria-label="返回终端">
               <span class="agent-mobile-back material-symbols-outlined" aria-hidden="true">arrow_back</span>
               <span class="agent-mobile-back agent-back-label" data-i18n="agent.backToTerminal">返回终端</span>
               <span class="agent-desktop-close material-symbols-outlined" aria-hidden="true">close</span>
             </button>
+          </div>
+        </div>
+        <div id="agent-connection-status" class="hidden px-3 py-2 text-xs border-b border-[var(--border)] shrink-0" role="status" aria-live="polite">
+          <span data-agent-connection-message></span>
+          <div class="flex gap-2 mt-2">
+            <button type="button" data-agent-retry class="cyber-button px-2 py-1" data-i18n="agent.retrySync"></button>
+            <button type="button" data-agent-force-stop class="cyber-button px-2 py-1" data-i18n="agent.stopCurrentTask"></button>
           </div>
         </div>
         <div id="agent-memory-drawer" class="agent-memory-drawer hidden flex flex-col bg-[var(--bg)] absolute inset-x-0 top-12 bottom-0 z-20 overflow-hidden">
@@ -317,7 +524,7 @@ export class AgentPanel {
           </div>
         </div>
         <div id="agent-messages" class="flex-1 overflow-y-auto px-4 py-3 space-y-3 custom-scrollbar text-[13px]"></div>
-        <div class="agent-panel-composer px-4 py-3 border-t border-[var(--border)] bg-[var(--bg-elevated)] shrink-0">
+        <div class="assistant-panel-footer agent-panel-composer">
           <div id="agent-quick-chips" class="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-2 select-none">
             <button type="button" class="agent-quick-chip shrink-0 text-[11px] px-2 py-0.5 rounded border border-outline-variant/60 hover:border-[var(--accent)] text-muted hover:text-primary transition-colors cursor-pointer flex items-center gap-1 bg-[var(--bg)]" data-prompt-key="promptError">
               <span class="material-symbols-outlined text-[13px] text-error">error_outline</span>
@@ -340,10 +547,10 @@ export class AgentPanel {
           <div class="flex gap-2.5 items-end">
             <textarea id="agent-input" data-i18n-placeholder="agent.placeholder" placeholder="描述你希望 Agent 完成的任务…"
               rows="1"
-              class="terminal-input flex-1 text-[13px] resize-none overflow-y-auto"
-              style="max-height: 140px; line-height: 1.5; padding: 8px 12px; border-radius: 8px;"
+              class="terminal-input assistant-field flex-1 resize-none overflow-y-auto"
+              style="max-height: 140px;"
               autocomplete="off"></textarea>
-            <button id="agent-send-btn" class="agent-send-btn shrink-0" data-i18n-title="agent.send" title="发送">
+            <button id="agent-send-btn" class="agent-send-btn assistant-accent-control shrink-0" data-i18n-title="agent.send" title="发送">
               <span class="material-symbols-outlined" style="font-size:20px;">arrow_upward</span>
             </button>
           </div>
@@ -357,6 +564,7 @@ export class AgentPanel {
       this.refreshCodeBlockActions();
       this.refreshResponseActions();
       this.refreshModeTooltips();
+      this.refreshSessionNotices();
       if (this.isMemoryDrawerOpen) {
         this.renderMemoryContent();
       }
@@ -368,6 +576,15 @@ export class AgentPanel {
       onClose: () => this.hide(),
     });
     this.messagesEl = this.panelEl.querySelector('#agent-messages');
+    this.messagesEl?.addEventListener('scroll', () => {
+      const messages = this.messagesEl;
+      if (!messages?.clientHeight) return;
+      if (this.autoScrollTop !== null && Math.abs(messages.scrollTop - this.autoScrollTop) <= 1) {
+        return;
+      }
+      this.autoScrollTop = null;
+      this.followMessages = messages.scrollHeight - messages.scrollTop - messages.clientHeight <= 48;
+    }, { passive: true });
     this.contextEl = this.panelEl.querySelector('#agent-context');
     this.inputEl = this.panelEl.querySelector('#agent-input') as HTMLTextAreaElement;
     this.sendBtn = this.panelEl.querySelector('#agent-send-btn');
@@ -385,7 +602,10 @@ export class AgentPanel {
     this.memoryBatchDeleteBtn = this.panelEl.querySelector('#agent-memory-batch-delete');
     this.bindEvents();
     this.updateInputState();
-    if (this.serverId) {
+    const carryover = this.consumeValidCarryover();
+    if (carryover) {
+      this.restoreFromCarryover(carryover);
+    } else if (this.serverId) {
       this.loadSessionDraft();
     }
   }
@@ -399,6 +619,8 @@ export class AgentPanel {
         }
       });
     });
+    this.panelEl?.querySelector('[data-agent-retry]')?.addEventListener('click', () => this.resumeConnection());
+    this.panelEl?.querySelector('[data-agent-force-stop]')?.addEventListener('click', () => this.handleStop());
     this.panelEl?.querySelector('#agent-close-btn')?.addEventListener('click', () => this.hide());
     this.panelEl?.querySelector('#agent-new-chat-btn')?.addEventListener('click', () => void this.handleNewChat());
     this.panelEl?.querySelector('#agent-memory-btn')?.addEventListener('click', () => this.toggleMemoryDrawer());
@@ -487,12 +709,14 @@ export class AgentPanel {
     if (!this.panelEl) return;
     this.isVisible = true;
     this.panelEl.style.display = 'flex';
+    this.showRecoveredConfirmation();
     // 强制触发 reflow 确保 CSS 平滑滑入过渡生效
     void this.panelEl.offsetWidth;
     this.panelEl.style.transform = 'translateX(0)';
     document.body.classList.add('agent-panel-open');
     this.inputEl?.focus();
     if (this.serverId) void this.fetchServerMemory();
+    this.scrollToBottom();
     requestAnimationFrame(() => this.onLayoutChange?.());
   }
 
@@ -545,22 +769,41 @@ export class AgentPanel {
 
   handleAgentFrame(msg: any): void {
     if (this.disposed) return;
+    if (msg.subType === 'state') {
+      if (this.syncId && msg.syncId === this.syncId && isAgentSessionState(msg.state)) {
+        this.applyAgentState(msg.state);
+      }
+      return;
+    }
+    if (this.connection === 'reconnecting') return;
+    if (msg.subType === 'error' && msg.code === 'agent_busy') {
+      if (this.inputEl && !this.inputEl.value) this.inputEl.value = this.lastSubmittedText;
+      notify(t('agent.busySync'), { variant: 'warning' });
+      this.resumeConnection();
+      return;
+    }
     // Correlation is local UI state, never an authentication credential.
     if (msg.requestId && msg.requestId !== this.activeRequestId) return;
     if (msg.requestId && !this.isAgentRunning &&
       ['run_start', 'thinking', 'executing', 'stream_chunk', 'stream_end', 'context_status'].includes(msg.subType)) return;
     switch (msg.subType) {
       case 'run_start':
+        this.activeRunId = typeof msg.runId === 'number' ? msg.runId : this.activeRunId;
         this.isAgentRunning = true;
-        this.hasConfirmedSession = true;
+        this.setConfirmedSession(true);
         this.updateInputState();
         break;
       case 'run_end':
+        this.endedRunId = typeof msg.runId === 'number' ? msg.runId : this.activeRunId;
+        this.isStopping = false;
         this.isAgentRunning = false;
-        this.rejectPendingConfirmation(false);
+        this.resolvePendingConfirmation(false, false, undefined, false);
+        this.recoveredConfirmation = null;
+        this.isWaitingConfirmation = false;
         if (this.streamingEl) this.markLastActiveMessageAborted();
         this.collapseThinkingProcess();
-        this.saveSessionDraft(msg.outcome !== 'completed');
+        this.lastRunInterrupted = msg.outcome !== 'completed';
+        this.saveSessionDraft(this.lastRunInterrupted);
         this.updateInputState();
         break;
       case 'thinking':
@@ -570,18 +813,26 @@ export class AgentPanel {
         this.showExecuting(msg.tool, msg.args);
         break;
       case 'stream_chunk':
+        if (typeof msg.textId === 'number') this.streamingTextId = msg.textId;
         this.handleStreamChunk(msg.content);
         break;
       case 'stream_end':
         this.handleStreamEnd(msg.content);
+        if (typeof msg.textId === 'number') this.completedTextId = msg.textId;
         break;
       case 'response':
         this.addAgentResponse(msg.messageKey ? t(msg.messageKey) : msg.content);
+        if (typeof msg.textId === 'number') this.completedTextId = msg.textId;
         break;
       case 'confirm_required':
         this.showConfirmDialog(msg.command, msg.reason, msg.confirmationId);
         break;
       case 'confirm_closed':
+        if (this.recoveredConfirmation?.confirmationId === msg.confirmationId) {
+          this.recoveredConfirmation = null;
+          this.isWaitingConfirmation = false;
+          this.updateInputState();
+        }
         if (this.pendingConfirmation?.confirmationId === msg.confirmationId) {
           this.resolvePendingConfirmation(false, false, msg.confirmationId, false);
         }
@@ -636,10 +887,15 @@ export class AgentPanel {
   /** 提交用户消息；返回 false 表示 Agent 当前不可接收新请求。 */
   sendMessage(text: string, terminalSelection: TerminalSelectionContext | null = null): boolean {
     const message = text.trim();
-    if (!message) return false;
+    if (!message || this.disposed || this.connection !== 'online' || this.isStopping) return false;
     if (this.isWaitingConfirmation) return false;
 
+    this.lastSubmittedText = message;
     this.activeRequestId = crypto.randomUUID();
+    this.activeRunId = null;
+    this.completedTextId = 0;
+    this.streamingTextId = 0;
+    this.endedRunId = null;
     const isSupersede = this.isAgentRunning;
     if (isSupersede) {
       this.markLastActiveMessageAborted();
@@ -649,10 +905,12 @@ export class AgentPanel {
     const outboundMessage = terminalSelection
       ? buildTerminalSelectionMessage(message, terminalSelection)
       : message;
+    const resumeContext = this.buildResumeContextPayload();
+    this.lastRunInterrupted = true;
 
     // Reset streaming + thinking process state
     this.streamingEl = null;
-    this.streamingText = '';
+    this.streamingNode = null;
     this.removeThinkingProcess();
     this.thinkingStepCount = 0;
     this.livePreviewCache = [];
@@ -669,6 +927,7 @@ export class AgentPanel {
       locale: getLocale(),
       timezone,
       supersede: isSupersede ? true : undefined,
+      ...(resumeContext ? { resumeContext } : {}),
     };
     this.wsSend?.(JSON.stringify(payload));
     return true;
@@ -677,42 +936,56 @@ export class AgentPanel {
   private updateInputState(): void {
     const isRunning = this.isAgentRunning;
     const isWaiting = this.isWaitingConfirmation;
+    const blocked = this.connection !== 'online';
+    const statusKey = this.connection === 'reconnecting' ? 'agent.connectionLost'
+      : this.connection === 'sync_failed' ? 'agent.syncFailed' : 'agent.syncing';
+    const status = this.panelEl?.querySelector<HTMLElement>('#agent-connection-status');
+    if (status) {
+      status.classList.toggle('hidden', !blocked && !this.isStopping);
+      status.querySelector('[data-agent-connection-message]')!.textContent =
+        t(this.isStopping ? 'agent.stopping' : statusKey);
+      status.querySelector('[data-agent-retry]')!.classList.toggle('hidden', this.connection !== 'sync_failed');
+      const stop = status.querySelector<HTMLButtonElement>('[data-agent-force-stop]')!;
+      stop.classList.toggle('hidden', this.connection === 'reconnecting');
+      stop.disabled = this.isStopping && this.connection === 'syncing';
+    }
+    const newChat = this.panelEl?.querySelector<HTMLButtonElement>('#agent-new-chat-btn');
+    if (newChat) newChat.disabled = blocked || this.isStopping;
 
     if (this.inputEl) {
-      this.inputEl.disabled = isWaiting;
-      this.inputEl.placeholder = isRunning ? t('agent.stopAndResend') : t('agent.placeholder');
+      this.inputEl.disabled = isWaiting || this.isStopping;
+      this.inputEl.placeholder = blocked ? t(statusKey)
+        : isRunning ? t('agent.stopAndResend') : t('agent.placeholder');
     }
 
     if (this.sendBtn) {
       const btn = this.sendBtn as HTMLButtonElement;
       if (isRunning) {
-        btn.disabled = false;
+        btn.disabled = blocked || this.isStopping;
         btn.classList.add('is-stopping');
         btn.title = t('agent.stop');
         btn.setAttribute('data-i18n-title', 'agent.stop');
-        // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
         btn.innerHTML = '<span class="material-symbols-outlined" style="font-size:18px;">stop</span>';
       } else {
         btn.classList.remove('is-stopping');
         btn.title = t('agent.send');
         btn.setAttribute('data-i18n-title', 'agent.send');
-        btn.disabled = isWaiting || !this.inputEl?.value.trim();
-        // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
+        btn.disabled = blocked || isWaiting || this.isStopping || !this.inputEl?.value.trim();
         btn.innerHTML = '<span class="material-symbols-outlined" style="font-size:20px;">arrow_upward</span>';
       }
     }
   }
 
   handleStop(): void {
+    if (this.disposed || this.connection === 'reconnecting') return;
     this.clearAutoConfirmTimers();
-    if (!this.isAgentRunning && !this.isWaitingConfirmation) return;
+    this.resolvePendingConfirmation(false, false, undefined, false);
+    this.recoveredConfirmation = null;
+    this.isWaitingConfirmation = false;
+    this.isStopping = true;
+    this.isAgentRunning = true;
     this.wsSend?.(JSON.stringify({ type: 'agent_stop' }));
-    if (this.isWaitingConfirmation) {
-      this.rejectPendingConfirmation(false);
-    }
-    this.isAgentRunning = false;
-    this.markLastActiveMessageAborted();
-    this.updateInputState();
+    this.resumeConnection();
   }
 
   private markLastActiveMessageAborted(): void {
@@ -721,21 +994,18 @@ export class AgentPanel {
       if (this.thinkingStatusEl) {
         this.thinkingStatusEl.textContent = `${t('agent.abortedBadge')} (${this.thinkingStepCount})`;
       }
-      const mainIcon = this.thinkingProcessEl.querySelector('.tp-icon') as HTMLElement | null;
-      if (mainIcon) {
-        mainIcon.textContent = 'cancel';
-        mainIcon.style.color = 'var(--error)';
-      }
+      this.setThinkingProcessIcon('cancel');
     }
 
     if (this.streamingEl) {
       this.streamingEl.remove();
       this.streamingEl = null;
-      this.streamingText = '';
+      this.streamingNode = null;
     }
   }
 
   private async handleNewChat(): Promise<void> {
+    if (this.disposed || this.connection !== 'online' || this.isStopping) return;
     if (this.sessionMessages.length > 0 || this.isAgentRunning) {
       const ok = await confirmAction({
         title: t('agent.newChat'),
@@ -745,23 +1015,35 @@ export class AgentPanel {
       if (!ok) return;
     }
 
-    if (this.isAgentRunning) {
-      this.handleStop();
-    }
+    if (this.disposed || this.connection !== 'online') return;
+    this.clearStateSync();
     this.wsSend?.(JSON.stringify({ type: 'agent_reset' }));
     this.resetPanelState();
   }
 
   private resetPanelState(): void {
     this.activeRequestId = null;
-    this.hasConfirmedSession = false;
+    this.activeRunId = null;
+    this.completedTextId = 0;
+    this.streamingTextId = 0;
+    this.endedRunId = null;
+    this.isStopping = false;
+    this.recoveredConfirmation = null;
+    this.isWaitingConfirmation = false;
+    this.restoredUserCount = 0;
+    this.lastRunInterrupted = false;
+    this.setConfirmedSession(false);
+    this.needsResumeContext = false;
+    this.pendingResumeInterrupted = false;
+    this.pendingResumeSteps = [];
+    this.pendingPartialResponse = '';
     this.sessionMessages = [];
     this.clearSessionDraft();
     if (this.messagesEl) {
       this.messagesEl.innerHTML = '';
     }
     this.streamingEl = null;
-    this.streamingText = '';
+    this.streamingNode = null;
     this.removeThinkingProcess();
     this.removeResumeChip();
     this.thinkingStepCount = 0;
@@ -776,13 +1058,18 @@ export class AgentPanel {
 
   private addUserMessage(text: string, hasTerminalSelection = false, userIndex?: number): void {
     this.removeResumeChip();
+    const totalUsersBefore = this.sessionMessages.filter((m) => m.role === 'user').length;
     const resolvedUserIndex =
       typeof userIndex === 'number'
         ? userIndex
-        : this.sessionMessages.filter((m) => m.role === 'user').length;
+        : Math.max(0, totalUsersBefore - this.restoredUserCount);
     this.sessionMessages.push({ role: 'user', content: text, hasTerminalSelection });
     this.saveSessionDraft(true);
-    this.appendMessage('user', text, { hasTerminalSelection, userIndex: resolvedUserIndex });
+    this.appendMessage('user', text, {
+      hasTerminalSelection,
+      userIndex: resolvedUserIndex,
+      restored: false,
+    });
   }
 
   private renderTerminalSelectionContext(): void {
@@ -793,7 +1080,6 @@ export class AgentPanel {
     if (!context) return;
 
     const source = context.sourceLabel || t('agent.selectionUnknownSource');
-    // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
     this.contextEl.innerHTML = `
       <div class="agent-context-chip">
         <details class="agent-context-details">
@@ -826,13 +1112,21 @@ export class AgentPanel {
       });
   }
 
+  private setThinkingProcessIcon(icon: 'agent' | 'done' | 'cancel'): void {
+    const node = this.thinkingProcessEl?.querySelector<HTMLElement>('.tp-icon');
+    if (!node) return;
+    node.classList.toggle('material-symbols-outlined', icon !== 'agent');
+    node.style.color = icon === 'cancel' ? 'var(--error)' : '';
+    if (icon === 'agent') node.replaceChildren(createAssistantIcon('agent'));
+    else node.textContent = icon === 'done' ? 'check_circle' : 'cancel';
+  }
+
   private reactivateThinkingProcess(): void {
     if (!this.thinkingProcessEl || !this.thinkingIsDone) return;
     this.thinkingIsDone = false;
     this.thinkingProcessEl.classList.remove('tp-done', 'tp-expanded');
 
-    const mainIcon = this.thinkingProcessEl.querySelector('.tp-icon') as HTMLElement | null;
-    if (mainIcon) mainIcon.textContent = 'smart_toy';
+    this.setThinkingProcessIcon('agent');
 
     const dots = this.thinkingProcessEl.querySelector('.thinking-dots') as HTMLElement | null;
     if (dots) dots.style.display = '';
@@ -865,14 +1159,16 @@ export class AgentPanel {
     this.ensureThinkingProcess();
     this.reactivateThinkingProcess();
     const cmd = args?.command || '';
+    const previewArgs = tool === 'write_file' ? { path: typeof args?.path === 'string' ? args.path : undefined } : args;
     const label =
       tool === 'ask_user_confirmation'
         ? t('agent.requestConfirmation')
         : tool === 'execute_command' && cmd
           ? `$ ${cmd}`
-          : `${tool}(${JSON.stringify(args || {})})`;
+          : `${tool}(${JSON.stringify(previewArgs || {})})`;
     this.addThinkingStep(tool, label);
     this.updateLivePreview(label);
+    if (this.isAgentRunning) this.saveSessionDraft(true);
   }
 
   private ensureThinkingProcess(): void {
@@ -881,11 +1177,10 @@ export class AgentPanel {
     const container = document.createElement('div');
     container.className = 'agent-thinking-process';
 
-    // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
     container.innerHTML = `
       <button class="tp-accordion" type="button">
         <span class="tp-chevron material-symbols-outlined">expand_more</span>
-        <span class="tp-icon material-symbols-outlined" style="font-variation-settings:'FILL' 1;">smart_toy</span>
+        <span class="tp-icon">${assistantIconMarkup('agent')}</span>
         <span class="tp-status">${t('agent.thinking')}</span>
         <div class="thinking-dots">
           <span class="w-1 h-1 rounded-full bg-[var(--agent-agent-color)] animate-bounce" style="animation-delay:0ms;"></span>
@@ -922,7 +1217,6 @@ export class AgentPanel {
     if (this.livePreviewCache.length > 2) this.livePreviewCache.shift();
     const icon =
       '<span class="material-symbols-outlined tp-live-icon" style="font-variation-settings:\'FILL\' 0;">terminal</span>';
-    // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
     this.thinkingLiveEl.innerHTML = this.livePreviewCache
       .map((l) => `<div class="tp-live-item">${icon}<span>${escapeHtml(l)}</span></div>`)
       .join('');
@@ -951,9 +1245,8 @@ export class AgentPanel {
     const icon =
       tool === 'execute_command' || tool === 'terminal'
         ? '<span class="material-symbols-outlined tp-step-icon" style="font-variation-settings:\'FILL\' 0;">terminal</span>'
-        : '<span class="material-symbols-outlined tp-step-icon" style="font-variation-settings:\'FILL\' 1;">smart_toy</span>';
+        : `<span class="tp-step-icon">${assistantIconMarkup('agent')}</span>`;
 
-    // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
     stepEl.innerHTML = `${icon}<span class="tp-step-label">${escapeHtml(label)}</span>`;
 
     this.thinkingCurrentEl.appendChild(stepEl);
@@ -994,7 +1287,6 @@ export class AgentPanel {
           step.tool === 'execute_command' || step.tool === 'terminal'
             ? '<span class="material-symbols-outlined tp-step-icon" style="font-variation-settings:\'FILL\' 0;">check_circle</span>'
             : '<span class="material-symbols-outlined tp-step-icon" style="font-variation-settings:\'FILL\' 1;">check_circle</span>';
-    // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
         stepEl.innerHTML = `${icon}<span class="tp-step-label">${escapeHtml(step.label)}</span>`;
         this.thinkingStepsEl.appendChild(stepEl);
       }
@@ -1013,8 +1305,7 @@ export class AgentPanel {
       });
     }
 
-    const mainIcon = this.thinkingProcessEl.querySelector('.tp-icon') as HTMLElement | null;
-    if (mainIcon) mainIcon.textContent = 'check_circle';
+    this.setThinkingProcessIcon('done');
 
     const dots = this.thinkingProcessEl.querySelector('.thinking-dots') as HTMLElement | null;
     if (dots) dots.style.display = 'none';
@@ -1044,7 +1335,7 @@ export class AgentPanel {
     if (this.streamingEl) {
       this.streamingEl.remove();
       this.streamingEl = null;
-      this.streamingText = '';
+      this.streamingNode = null;
     }
     this.collapseThinkingProcess();
     this.sessionMessages.push({ role: 'response', content: content || '' });
@@ -1053,19 +1344,14 @@ export class AgentPanel {
   }
 
   private handleStreamChunk(content: string): void {
-    // First chunk: collapse thinking, create the streaming message element
     if (!this.streamingEl) {
       this.collapseThinkingProcess();
-    }
-    if (!this.streamingEl) {
-      this.streamingText = '';
       const el = document.createElement('div');
       el.className = 'agent-message agent-response';
 
       const themeColor = 'var(--agent-agent-color)';
-      const roleIcon = `<span class="material-symbols-outlined text-[15px]" style="color:${themeColor};font-variation-settings:'FILL' 1;">smart_toy</span>`;
+      const roleIcon = `<span class="text-[15px]" style="color:${themeColor};">${assistantIconMarkup('agent')}</span>`;
 
-      // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
       el.innerHTML = `
         <div class="flex gap-2 items-start">
           <div class="agent-role-icon-wrapper">${roleIcon}</div>
@@ -1075,51 +1361,35 @@ export class AgentPanel {
         </div>
       `;
 
+      const cursor = document.createElement('span');
+      cursor.className = 'streaming-cursor';
+      cursor.setAttribute('aria-hidden', 'true');
+      this.streamingNode = document.createTextNode('');
+      el.querySelector('.agent-md-content')!.append(this.streamingNode, cursor);
       this.streamingEl = el;
       this.messagesEl?.appendChild(el);
     }
 
-    // Append plain text as it arrives; keep a live blinking cursor visible
-    this.streamingText += content;
-    const contentEl = this.streamingEl.querySelector('.agent-md-content');
-    if (contentEl) {
-      contentEl.textContent = this.streamingText;
-      if (!contentEl.querySelector('.streaming-cursor')) {
-        const cursor = document.createElement('span');
-        cursor.className = 'streaming-cursor';
-        contentEl.appendChild(cursor);
-      }
-    }
+    this.streamingNode?.appendData(content);
     this.scrollToBottom();
   }
 
   private handleStreamEnd(content: string): void {
     if (this.streamingEl) {
-      const finalContent = content || this.streamingText || '';
+      const finalContent = content || this.streamingNode?.data || '';
       // Remove raw text + cursor, replace with fully parsed Markdown
       const contentEl = this.streamingEl.querySelector('.agent-md-content');
       if (contentEl) {
         contentEl.classList.remove('whitespace-pre-wrap');
-        // renderMarkdown() wraps output in its own .agent-md-content div,
-        // so we extract the inner HTML to avoid nesting.
-        const tmp = document.createElement('div');
-        // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
-        tmp.innerHTML = this.renderMarkdown(finalContent);
-        const inner = tmp.querySelector('.agent-md-content');
-        if (inner) {
-          // Sanitized renderMarkdown output only; missing wrapper falls back to text.
-          // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
-          contentEl.innerHTML = inner.innerHTML;
-        } else {
-          contentEl.textContent = finalContent;
-        }
+        contentEl.innerHTML = this.renderMarkdown(finalContent);
         this.enhanceCodeBlocks(contentEl);
       }
       this.attachResponseActions(this.streamingEl, finalContent);
       this.sessionMessages.push({ role: 'response', content: finalContent });
       this.saveSessionDraft(this.isAgentRunning);
       this.streamingEl = null;
-      this.streamingText = '';
+      this.streamingNode = null;
+      this.scrollToBottom();
     } else {
       // Fallback: no streaming element (e.g., empty response)
       this.addAgentResponse(content || '');
@@ -1130,15 +1400,15 @@ export class AgentPanel {
     if (this.streamingEl) {
       this.streamingEl.remove();
       this.streamingEl = null;
-      this.streamingText = '';
+      this.streamingNode = null;
     }
     this.collapseThinkingProcess();
     this.sessionMessages.push({ role: 'error', content: message || t('feedback.danger') });
-    this.saveSessionDraft(false);
+    this.saveSessionDraft(this.isAgentRunning || this.lastRunInterrupted || this.pendingResumeInterrupted);
     this.appendMessage('error', message || t('feedback.danger'));
   }
 
-  private showConfirmDialog(command: string, reason: string, confirmationId: unknown): void {
+  private showConfirmDialog(command: string, reason: string, confirmationId: unknown, recovered = false): void {
     if (typeof confirmationId !== 'string' || !/^[A-Za-z0-9_-]{16,64}$/.test(confirmationId)) {
       // Fail closed for legacy/malformed requests; never send an unbound approval.
       this.wsSend?.(JSON.stringify({ type: 'agent_confirm', approved: false, command, confirmationId }));
@@ -1158,7 +1428,7 @@ export class AgentPanel {
     this.isWaitingConfirmation = true;
     this.updateInputState();
 
-    const isAuto = this.agentMode === 'auto';
+    const isAuto = !recovered && this.agentMode === 'auto';
     const el = document.createElement('div');
     el.className = 'agent-confirm p-3 rounded border border-[var(--error)] bg-[var(--error-bg)]';
     el.setAttribute('role', 'alertdialog');
@@ -1177,7 +1447,6 @@ export class AgentPanel {
       ? t('agent.confirmAutoCountdown', { seconds: 3 })
       : t('agent.confirm');
 
-    // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
     el.innerHTML = `
       <div class="flex items-center justify-between gap-1 mb-1">
         <div id="agent-confirm-title" class="text-[11px] font-bold text-[var(--error)] flex items-center gap-1 min-w-0 truncate">
@@ -1267,6 +1536,7 @@ export class AgentPanel {
   private resolvePendingConfirmation(
     approved: boolean, restoreFocus = true, expectedId?: string, notifyServer = true
   ): void {
+    if (approved && this.connection !== 'online') return;
     const pending = this.pendingConfirmation;
     if (!pending || (expectedId !== undefined && pending.confirmationId !== expectedId)) return;
     this.clearAutoConfirmTimers();
@@ -1303,18 +1573,17 @@ export class AgentPanel {
   private convertStreamToThoughtStep(): void {
     if (!this.streamingEl) return;
 
-    const thoughts = this.streamingText.trim();
+    const thoughts = (this.streamingNode?.data ?? '').trim();
     this.streamingEl.remove();
     this.streamingEl = null;
-    this.streamingText = '';
+    this.streamingNode = null;
 
     if (thoughts && this.thinkingProcessEl) {
       // 重新激活思考面板
       this.thinkingIsDone = false;
       this.thinkingProcessEl.classList.remove('tp-done');
 
-      const mainIcon = this.thinkingProcessEl.querySelector('.tp-icon') as HTMLElement | null;
-      if (mainIcon) mainIcon.textContent = 'smart_toy';
+      this.setThinkingProcessIcon('agent');
 
       const dots = this.thinkingProcessEl.querySelector('.thinking-dots') as HTMLElement | null;
       if (dots) dots.style.display = '';
@@ -1327,7 +1596,7 @@ export class AgentPanel {
   private appendMessage(
     role: string,
     content: string,
-    options: { hasTerminalSelection?: boolean; userIndex?: number } = {}
+    options: { hasTerminalSelection?: boolean; userIndex?: number; restored?: boolean } = {}
   ): void {
     const el = document.createElement('div');
     el.className = `agent-message agent-${role}`;
@@ -1348,14 +1617,14 @@ export class AgentPanel {
     const roleIcon = isUser
       ? `<span class="material-symbols-outlined text-[15px]" style="color:${themeColor};font-variation-settings:'FILL' 1;">person</span>`
       : isAgent
-        ? `<span class="material-symbols-outlined text-[15px]" style="color:${themeColor};font-variation-settings:'FILL' 1;">smart_toy</span>`
+        ? `<span class="text-[15px]" style="color:${themeColor};">${assistantIconMarkup('agent')}</span>`
         : isExecuting
           ? `<span class="material-symbols-outlined text-[15px]" style="color:${themeColor};font-variation-settings:'FILL' 0;">terminal</span>`
           : `<span class="material-symbols-outlined text-[15px]" style="color:${themeColor};font-variation-settings:'FILL' 1;">error</span>`;
 
     let renderedContent: string;
     if (isAgent) {
-      renderedContent = this.renderMarkdown(content || '');
+      renderedContent = `<div class="agent-md-content">${this.renderMarkdown(content || '')}</div>`;
     } else if (isExecuting) {
       renderedContent = `<div class="font-code text-[11px]" style="color:${themeColor};white-space:pre-wrap;word-break:break-all;">${escapeHtml(content)}</div>`;
     } else {
@@ -1364,12 +1633,14 @@ export class AgentPanel {
 
     // User messages: bubble on right. Agent/others: full width on left.
     if (isUser) {
+      if (options.restored) {
+        el.dataset.restoredUser = 'true';
+      }
       if (typeof options.userIndex === 'number') {
         el.dataset.userIndex = String(options.userIndex);
       }
       this.renderUserMessageContent(el, content, options);
     } else {
-    // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
       el.innerHTML = `
         <div class="flex gap-2 items-start">
           <div class="agent-role-icon-wrapper">${roleIcon}</div>
@@ -1383,13 +1654,13 @@ export class AgentPanel {
       this.enhanceCodeBlocks(el);
       this.attachResponseActions(el, content);
     }
-    this.scrollToBottom();
+    this.scrollToBottom(isUser && !options.restored);
   }
 
   private renderUserMessageContent(
     el: HTMLElement,
     content: string,
-    options: { hasTerminalSelection?: boolean; userIndex?: number }
+    options: { hasTerminalSelection?: boolean; userIndex?: number; restored?: boolean }
   ): void {
     const themeColor = 'var(--agent-user-color)';
     const roleIcon = `<span class="material-symbols-outlined text-[15px]" style="color:${themeColor};font-variation-settings:'FILL' 1;">person</span>`;
@@ -1401,8 +1672,13 @@ export class AgentPanel {
           <span>${t('agent.selectionAttachedMessage')}</span>
         </div>`
         : '';
+    const canEdit = !(options.restored && this.hasConfirmedSession);
+    const editBtnHtml = canEdit
+      ? `<button type="button" class="agent-user-action-btn agent-user-edit-btn" data-i18n-title="agent.editPrompt" title="${t('agent.editPrompt')}">
+              <span class="material-symbols-outlined text-[13px]">edit</span>
+            </button>`
+      : '';
 
-    // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
     el.innerHTML = `
       <div class="flex justify-end agent-user-container group relative">
         <div class="max-w-[calc(100%-64px)] px-3 py-2 rounded-lg agent-user-bubble relative" style="background: color-mix(in srgb, ${themeColor} 12%, transparent); border: 1px solid color-mix(in srgb, ${themeColor} 30%, transparent);">
@@ -1415,9 +1691,7 @@ export class AgentPanel {
             <button type="button" class="agent-user-action-btn agent-user-copy-btn" data-i18n-title="agent.copyPrompt" title="${t('agent.copyPrompt')}">
               <span class="material-symbols-outlined text-[13px]">content_copy</span>
             </button>
-            <button type="button" class="agent-user-action-btn agent-user-edit-btn" data-i18n-title="agent.editPrompt" title="${t('agent.editPrompt')}">
-              <span class="material-symbols-outlined text-[13px]">edit</span>
-            </button>
+            ${editBtnHtml}
           </div>
         </div>
       </div>
@@ -1429,7 +1703,7 @@ export class AgentPanel {
   private bindUserMessageActions(
     el: HTMLElement,
     content: string,
-    options: { hasTerminalSelection?: boolean; userIndex?: number }
+    options: { hasTerminalSelection?: boolean; userIndex?: number; restored?: boolean }
   ): void {
     const copyBtn = el.querySelector<HTMLButtonElement>('.agent-user-copy-btn');
     const editBtn = el.querySelector<HTMLButtonElement>('.agent-user-edit-btn');
@@ -1451,15 +1725,15 @@ export class AgentPanel {
   private enterInlineEditMode(
     el: HTMLElement,
     originalContent: string,
-    options: { hasTerminalSelection?: boolean; userIndex?: number }
+    options: { hasTerminalSelection?: boolean; userIndex?: number; restored?: boolean }
   ): void {
+    if (options.restored && this.hasConfirmedSession) return;
     if (this.isAgentRunning) {
       this.handleStop();
     }
 
     const themeColor = 'var(--agent-user-color)';
 
-    // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
     el.innerHTML = `
       <div class="flex flex-col items-end agent-user-edit-container w-full">
         <div class="agent-user-edit-bubble max-w-[85%] min-w-[160px] rounded-xl px-3 py-2 relative transition-all"
@@ -1481,15 +1755,21 @@ export class AgentPanel {
     const textarea = el.querySelector<HTMLTextAreaElement>('.agent-user-edit-textarea')!;
     const cancelBtn = el.querySelector<HTMLButtonElement>('.agent-user-edit-cancel')!;
     const saveBtn = el.querySelector<HTMLButtonElement>('.agent-user-edit-save')!;
+    const baseline = textarea.value.trim();
 
     const autoResize = () => {
       textarea.style.height = 'auto';
       textarea.style.height = `${Math.min(Math.max(textarea.scrollHeight, 24), 200)}px`;
-      saveBtn.disabled = !textarea.value.trim();
+      const text = textarea.value.trim();
+      saveBtn.disabled = !text || text === baseline;
     };
 
     autoResize();
+    textarea.focus();
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+    // 抽屉动画/重排未立即接管焦点时，仅在仍未聚焦且用户未重新选区时补聚焦
     requestAnimationFrame(() => {
+      if (!textarea.isConnected || document.activeElement === textarea) return;
       textarea.focus();
       textarea.setSelectionRange(textarea.value.length, textarea.value.length);
     });
@@ -1504,7 +1784,7 @@ export class AgentPanel {
 
     const saveAndSubmit = () => {
       const newText = textarea.value.trim();
-      if (!newText) return;
+      if (!newText || newText === baseline) return;
       this.submitInlineEdit(el, newText, options);
     };
 
@@ -1539,17 +1819,28 @@ export class AgentPanel {
   private submitInlineEdit(
     el: HTMLElement,
     newText: string,
-    options: { hasTerminalSelection?: boolean; userIndex?: number }
+    options: { hasTerminalSelection?: boolean; userIndex?: number; restored?: boolean }
   ): void {
-    if (!newText.trim()) return;
+    if (!newText.trim() || this.disposed || this.connection !== 'online' || this.isStopping) return;
+    if (options.restored && this.hasConfirmedSession) return;
 
     const wasRunning = this.isAgentRunning;
     if (wasRunning) {
-      this.handleStop();
+      this.resolvePendingConfirmation(false, false, undefined, false);
+      this.recoveredConfirmation = null;
+      this.isWaitingConfirmation = false;
+      this.wsSend?.(JSON.stringify({ type: 'agent_stop' }));
     }
+    this.lastSubmittedText = newText;
+    this.activeRunId = null;
+    this.completedTextId = 0;
+    this.streamingTextId = 0;
+    this.endedRunId = null;
 
-    // 若当前会话属于离线草稿加载且尚未在当前连接产生过有效运行轮次，安全归一为第 0 轮
-    const targetUserIndex = this.hasConfirmedSession ? (options.userIndex ?? 0) : 0;
+    // 使用该消息在 DOM 用户消息中的实际顺序定位 sessionMessages，避免受已恢复旧历史计数干扰
+    const domUserOrdinal = Array.from(
+      this.messagesEl?.querySelectorAll<HTMLElement>('.agent-message.agent-user') ?? []
+    ).indexOf(el);
 
     // 1. 删除当前消息之后的所有后续节点（思考、执行、回复等全部清除，无需保留留痕）
     while (el.nextElementSibling) {
@@ -1559,26 +1850,44 @@ export class AgentPanel {
     // 2. 截断 sessionMessages 至当前用户消息轮次
     let currentUserCount = 0;
     let targetSessionIndex = -1;
-    for (let i = 0; i < this.sessionMessages.length; i++) {
-      if (this.sessionMessages[i].role === 'user') {
-        if (currentUserCount === targetUserIndex) {
-          targetSessionIndex = i;
-          break;
+    if (domUserOrdinal >= 0) {
+      for (let i = 0; i < this.sessionMessages.length; i++) {
+        if (this.sessionMessages[i].role === 'user') {
+          if (currentUserCount === domUserOrdinal) {
+            targetSessionIndex = i;
+            break;
+          }
+          currentUserCount++;
         }
-        currentUserCount++;
       }
     }
     if (targetSessionIndex !== -1) {
       this.sessionMessages = this.sessionMessages.slice(0, targetSessionIndex);
     }
 
+    let targetUserIndex: number | undefined;
+    let resumeContext: string | undefined;
+    if (this.hasConfirmedSession) {
+      targetUserIndex = options.userIndex ?? 0;
+    } else {
+      // 未在当前会话确认过运行：按新会话第 0 轮发起，仅保留此前早于编辑位置的恢复上下文
+      this.restoredUserCount = this.sessionMessages.filter((m) => m.role === 'user').length;
+      this.pendingResumeSteps = [];
+      this.pendingPartialResponse = '';
+      this.pendingResumeInterrupted = false;
+      this.needsResumeContext = this.sessionMessages.length > 0;
+      resumeContext = this.buildResumeContextPayload();
+      targetUserIndex = undefined;
+    }
+
     // 3. 移除当前编辑态 DOM，通过 addUserMessage 重建该用户消息气泡并更新草稿
     el.remove();
-    this.addUserMessage(newText, !!options.hasTerminalSelection, targetUserIndex);
+    this.lastRunInterrupted = true;
+    this.addUserMessage(newText, !!options.hasTerminalSelection, targetUserIndex ?? 0);
 
     // 4. 重置流式与思考状态
     this.streamingEl = null;
-    this.streamingText = '';
+    this.streamingNode = null;
     this.removeThinkingProcess();
     this.thinkingStepCount = 0;
     this.livePreviewCache = [];
@@ -1595,28 +1904,31 @@ export class AgentPanel {
       requestId: this.activeRequestId,
       locale: getLocale(),
       timezone,
-      userIndex: targetUserIndex,
+      ...(typeof targetUserIndex === 'number' ? { userIndex: targetUserIndex } : {}),
+      ...(resumeContext ? { resumeContext } : {}),
       supersede: wasRunning ? true : undefined,
     };
     this.wsSend?.(JSON.stringify(payload));
   }
 
   private renderMarkdown(text: string): string {
-    // marked parses full GFM; renderer hooks inject theme-aware classes.
-    // DOMPurify strips XSS (javascript:/vbscript:/data: URLs, event handlers, etc.).
     let raw: string;
+    inlineLinkDepth = 0;
     try {
       raw = marked.parse(text, { async: false }) as string;
     } catch {
-      // Fallback: escape and return raw as paragraph if parser fails
-      return `<div class="agent-md-content">${escapeHtml(text)}</div>`;
+      return escapeHtml(text);
+    } finally {
+      inlineLinkDepth = 0;
     }
-    const clean = DOMPurify.sanitize(raw, {
-      ADD_ATTR: ['target', 'rel', 'class', 'loading', 'data-code-language'],
-      ALLOW_UNKNOWN_PROTOCOLS: false,
-      USE_PROFILES: { html: true },
+    // Only GFM output is renderable. A navigable href never loads a resource by itself.
+    return DOMPurify.sanitize(raw, {
+      ALLOWED_TAGS: ['a', 'blockquote', 'br', 'code', 'del', 'div', 'em', 'h1', 'h2', 'h3', 'h4',
+        'h5', 'h6', 'hr', 'input', 'li', 'ol', 'p', 'pre', 'span', 'strong', 'table', 'tbody', 'td', 'th', 'thead', 'tr', 'ul'],
+      ALLOWED_ATTR: ['align', 'aria-hidden', 'checked', 'class', 'data-code-language', 'disabled', 'href',
+        'rel', 'start', 'target', 'title', 'type'],
+      ALLOW_DATA_ATTR: false,
     });
-    return `<div class="agent-md-content">${clean}</div>`;
   }
 
   private enhanceCodeBlocks(root: ParentNode): void {
@@ -1772,12 +2084,17 @@ export class AgentPanel {
     });
   }
 
-  private scrollToBottom(): void {
-    if (this.messagesEl) {
-      requestAnimationFrame(() => {
-        this.messagesEl!.scrollTop = this.messagesEl!.scrollHeight;
-      });
-    }
+  private scrollToBottom(force = false): void {
+    if (force) this.followMessages = true;
+    if (!this.messagesEl || !this.followMessages || this.scrollFrame !== null) return;
+    this.scrollFrame = requestAnimationFrame(() => {
+      this.scrollFrame = null;
+      if (this.messagesEl && this.followMessages) {
+        this.messagesEl.scrollTop = this.messagesEl.scrollHeight;
+        const after = this.messagesEl.scrollTop;
+        this.autoScrollTop = after > 0 ? after : null;
+      }
+    });
   }
 
   private renderResumeChip(): void {
@@ -1789,7 +2106,6 @@ export class AgentPanel {
     chip.id = 'agent-resume-task-chip';
     chip.className =
       'agent-quick-chip shrink-0 text-[11px] px-2.5 py-0.5 rounded border border-warning/60 hover:border-warning text-warning hover:text-primary transition-colors cursor-pointer flex items-center gap-1 bg-warning/10 font-medium';
-    // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
     chip.innerHTML = `
       <span class="material-symbols-outlined text-[13px]">play_circle</span>
       <span data-i18n="agent.resumeInterruptedTask">${escapeHtml(t('agent.resumeInterruptedTask'))}</span>
@@ -1803,6 +2119,105 @@ export class AgentPanel {
 
   private removeResumeChip(): void {
     this.panelEl?.querySelector('#agent-resume-task-chip')?.remove();
+  }
+
+  private consumeValidCarryover(): AgentReconnectCarryover | null {
+    const carryover = this.initialCarryover;
+    this.initialCarryover = null;
+    if (!carryover || !this.isLoggedIn || this.disposed) return null;
+    if (typeof this.githubId !== 'number' || carryover.githubId !== this.githubId) return null;
+    if (carryover.serverId !== this.serverId) return null;
+    const hasContent =
+      carryover.messages.length > 0 ||
+      carryover.wasInterrupted ||
+      carryover.interruptedSteps.length > 0 ||
+      Boolean(carryover.partialResponse) ||
+      Boolean(carryover.unsentInput) ||
+      Boolean(carryover.pendingTerminalSelection);
+    return hasContent ? carryover : null;
+  }
+
+  private applyRestoredHistory(
+    messages: AgentResumeContextMessage[],
+    options: { wasInterrupted: boolean; interruptedSteps: string[]; partialResponse: string }
+  ): void {
+    if (!this.messagesEl) return;
+    this.sessionMessages = messages.slice(-20).map((m) => ({ ...m }));
+    this.messagesEl.innerHTML = '';
+    for (const m of this.sessionMessages) {
+      this.appendMessage(m.role, m.content, {
+        hasTerminalSelection: m.hasTerminalSelection,
+        restored: true,
+      });
+    }
+    this.restoredUserCount = this.sessionMessages.filter((m) => m.role === 'user').length;
+    this.pendingResumeInterrupted = options.wasInterrupted;
+    this.pendingResumeSteps = options.interruptedSteps.slice(-12);
+    this.pendingPartialResponse = options.partialResponse;
+    this.lastRunInterrupted = options.wasInterrupted;
+    this.needsResumeContext =
+      this.sessionMessages.length > 0 ||
+      this.pendingResumeSteps.length > 0 ||
+      Boolean(this.pendingPartialResponse);
+  }
+
+  private restoreFromCarryover(carryover: AgentReconnectCarryover): void {
+    this.applyRestoredHistory(carryover.messages, carryover);
+
+    if (this.needsResumeContext || carryover.wasInterrupted) {
+      this.appendSessionNotice(
+        carryover.wasInterrupted
+          ? 'agent.reconnectedInterruptedNotice'
+          : 'agent.reconnectedContextNotice'
+      );
+    }
+    if (carryover.wasInterrupted) {
+      this.renderResumeChip();
+      this.saveSessionDraft(true);
+    }
+    if (carryover.unsentInput && this.inputEl) {
+      this.inputEl.value = carryover.unsentInput;
+      this.inputEl.style.height = 'auto';
+      this.inputEl.style.height = `${Math.min(this.inputEl.scrollHeight, 140)}px`;
+    }
+    if (carryover.pendingTerminalSelection) {
+      this.pendingTerminalSelection = carryover.pendingTerminalSelection;
+      this.renderTerminalSelectionContext();
+    }
+    this.updateInputState();
+  }
+
+  private appendSessionNotice(
+    key: 'agent.reconnectedInterruptedNotice' | 'agent.reconnectedContextNotice'
+  ): void {
+    if (!this.messagesEl) return;
+    const notice = document.createElement('div');
+    notice.className =
+      'agent-session-notice text-[11px] text-muted px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--bg-elevated)]/60 flex items-center gap-1.5';
+    notice.innerHTML = `
+      <span class="material-symbols-outlined text-[13px] shrink-0" aria-hidden="true">info</span>
+      <span data-i18n="${key}">${escapeHtml(t(key))}</span>
+    `;
+    this.messagesEl.appendChild(notice);
+    this.scrollToBottom();
+  }
+
+  private refreshSessionNotices(): void {
+    this.panelEl?.querySelectorAll<HTMLElement>('.agent-session-notice [data-i18n]').forEach((el) => {
+      const key = el.dataset.i18n;
+      if (key) el.textContent = t(key as any);
+    });
+  }
+
+  private buildResumeContextPayload(): string | undefined {
+    if (this.hasConfirmedSession || !this.needsResumeContext) return undefined;
+    const payload = buildAgentResumeContext({
+      messages: this.sessionMessages,
+      wasInterrupted: this.pendingResumeInterrupted,
+      interruptedSteps: this.pendingResumeSteps,
+      partialResponse: this.pendingPartialResponse,
+    });
+    return payload || undefined;
   }
 
   private get sessionDraftKey(): string | null {
@@ -1835,16 +2250,13 @@ export class AgentPanel {
         localStorage.removeItem(key);
         return;
       }
-      this.sessionMessages = [...draft.messages];
-      this.messagesEl.innerHTML = '';
-      let userCounter = 0;
-      for (const m of this.sessionMessages) {
-        const uIdx = m.role === 'user' ? userCounter++ : undefined;
-        this.appendMessage(m.role, m.content, {
-          hasTerminalSelection: m.hasTerminalSelection,
-          userIndex: uIdx,
-        });
-      }
+      this.applyRestoredHistory(draft.messages, {
+        wasInterrupted: true,
+        interruptedSteps: Array.isArray(draft.interruptedSteps)
+          ? draft.interruptedSteps.filter((s: unknown): s is string => typeof s === 'string')
+          : [],
+        partialResponse: typeof draft.partialResponse === 'string' ? draft.partialResponse : '',
+      });
       this.renderResumeChip();
     } catch {
       /* ignore corrupted draft */
@@ -1860,12 +2272,15 @@ export class AgentPanel {
         localStorage.removeItem(key);
         return;
       }
+      const { steps, partial } = this.collectInterruptedSnapshot();
       const draft = {
         githubId: this.githubId,
         serverId: this.serverId,
         updatedAt: Date.now(),
         messages: this.sessionMessages.slice(-20),
         wasInterrupted: true,
+        ...(steps.length > 0 ? { interruptedSteps: steps } : {}),
+        ...(partial ? { partialResponse: partial } : {}),
       };
       localStorage.setItem(key, JSON.stringify(draft));
     } catch {
@@ -1885,8 +2300,18 @@ export class AgentPanel {
 
   dispose(): void {
     this.disposed = true;
+    this.memoryRequestId++;
+    if (this.scrollFrame !== null) cancelAnimationFrame(this.scrollFrame);
+    this.scrollFrame = null;
+    this.autoScrollTop = null;
+    this.streamingEl = null;
+    this.streamingNode = null;
+    this.unifiedMemory = { workLogs: [], knowledge: [] };
+    this.clearStateSync();
+    this.recoveredConfirmation = null;
     this.rejectPendingConfirmation(false);
     this.clearAutoConfirmTimers();
+    this.wsSend = null;
     this.localeCleanup?.();
     this.localeCleanup = null;
     this.pendingTerminalSelection = null;
@@ -1936,11 +2361,15 @@ export class AgentPanel {
     if (this.memoryDrawerEl) {
       this.memoryDrawerEl.classList.add('hidden');
     }
-    this.exitBatchMode();
+    const wasRevealed = this.revealedSecretIds.size > 0;
+    this.revealedSecretIds.clear();
+    if (this.isBatchMode) this.exitBatchMode();
+    else if (wasRevealed) this.renderMemoryContent();
     this.closeAddKnowledgeForm();
   }
 
   switchMemoryTab(tab: 'workLog' | 'knowledge'): void {
+    if (this.activeMemoryTab !== tab && this.memoryContentEl) this.memoryContentEl.scrollTop = 0;
     this.activeMemoryTab = tab;
     this.exitBatchMode();
     if (this.memoryTabWorkLogBtn && this.memoryTabKnowledgeBtn) {
@@ -2008,22 +2437,24 @@ export class AgentPanel {
   }
 
   private async handleBatchDelete(): Promise<void> {
-    if (this.selectedKnowledgeIds.size === 0 || !this.serverId) return;
-    const count = this.selectedKnowledgeIds.size;
+    const serverId = this.serverId;
+    if (this.selectedKnowledgeIds.size === 0 || !serverId) return;
+    const ids = Array.from(this.selectedKnowledgeIds);
+    const count = ids.length;
     const ok = await confirmAction({
       title: t('agent.batchDelete'),
       message: t('agent.batchDeleteConfirm', { count }),
       variant: 'danger',
     });
-    if (!ok) return;
+    if (!ok || this.disposed || this.serverId !== serverId) return;
 
     try {
-      const ids = Array.from(this.selectedKnowledgeIds);
-      const res = await fetch(`/api/servers/${this.serverId}/knowledge/batch`, {
+      const res = await fetch(`/api/servers/${serverId}/knowledge/batch`, {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ids }),
       });
+      if (this.disposed || this.serverId !== serverId) return;
       if (res.ok) {
         notify(t('agent.batchDeleteSuccess', { count }), { variant: 'success' });
         this.exitBatchMode();
@@ -2033,7 +2464,9 @@ export class AgentPanel {
         notify((err as any).error || 'Failed to delete', { variant: 'danger' });
       }
     } catch {
-      notify('Failed to delete', { variant: 'danger' });
+      if (!this.disposed && this.serverId === serverId) {
+        notify('Failed to delete', { variant: 'danger' });
+      }
     }
   }
 
@@ -2079,26 +2512,28 @@ export class AgentPanel {
   }
 
   private async fetchServerMemory(): Promise<void> {
-    if (!this.serverId) {
-      this.unifiedMemory = { workLogs: [], knowledge: [] };
-      this.renderMemoryContent();
-      return;
-    }
-    try {
-      const res = await fetch(`/api/servers/${this.serverId}/memory`);
-      if (res.ok) {
-        this.unifiedMemory = (await res.json()) as UnifiedServerMemory;
-      } else {
-        this.unifiedMemory = { workLogs: [], knowledge: [] };
+    const requestId = ++this.memoryRequestId;
+    const serverId = this.serverId;
+    let memory: UnifiedServerMemory = { workLogs: [], knowledge: [] };
+    if (serverId) {
+      try {
+        const res = await fetch(`/api/servers/${serverId}/memory`, { signal: AbortSignal.timeout(10_000) });
+        if (res.ok) {
+          const data = (await res.json()) as UnifiedServerMemory | null;
+          if (data && Array.isArray(data.workLogs) && Array.isArray(data.knowledge)) memory = data;
+        }
+      } catch {
+        // A failed read leaves the drawer empty for this server.
       }
-    } catch {
-      this.unifiedMemory = { workLogs: [], knowledge: [] };
     }
+    if (this.disposed || requestId !== this.memoryRequestId) return;
+    this.unifiedMemory = memory;
     this.renderMemoryContent();
   }
 
   private renderMemoryContent(): void {
     if (!this.memoryContentEl) return;
+    const scrollTop = this.memoryContentEl.scrollTop;
     const locale = getLocale();
 
     if (this.memoryCountEl) {
@@ -2114,7 +2549,6 @@ export class AgentPanel {
     }
 
     if (!this.serverId) {
-      // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
       this.memoryContentEl.innerHTML = `
         <div class="p-4 text-center text-muted text-xs">
           ${t('agent.memoryDirectNotice')}
@@ -2127,7 +2561,6 @@ export class AgentPanel {
 
     if (this.activeMemoryTab === 'workLog') {
       if (this.unifiedMemory.workLogs.length === 0) {
-        // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
         this.memoryContentEl.innerHTML = `
           <div class="p-4 text-center text-muted text-xs">
             ${t('agent.workLogEmpty')}
@@ -2156,8 +2589,8 @@ export class AgentPanel {
         })
         .join('');
 
-      // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
       this.memoryContentEl.innerHTML = logsHtml;
+      this.memoryContentEl.scrollTop = scrollTop;
 
       this.memoryContentEl.querySelectorAll<HTMLElement>('.agent-log-summary').forEach((el) => {
         el.addEventListener('click', (e) => {
@@ -2169,19 +2602,20 @@ export class AgentPanel {
       this.memoryContentEl.querySelectorAll<HTMLButtonElement>('.agent-log-delete-btn').forEach((btn) => {
         btn.addEventListener('click', async () => {
           const logId = Number(btn.dataset.id);
-          if (!logId || !this.serverId) return;
+          const serverId = this.serverId;
+          if (!logId || !serverId) return;
           const ok = await confirmAction({
             title: t('common.delete'),
             message: t('agent.memoryDeleteConfirm'),
             variant: 'danger',
           });
-          if (!ok) return;
+          if (!ok || this.disposed || this.serverId !== serverId) return;
 
           try {
-            const res = await fetch(`/api/servers/${this.serverId}/work-logs/${logId}`, {
+            const res = await fetch(`/api/servers/${serverId}/work-logs/${logId}`, {
               method: 'DELETE',
             });
-            if (res.ok) {
+            if (res.ok && !this.disposed && this.serverId === serverId) {
               notify(t('agent.memoryDeleted'), { variant: 'success' });
               void this.fetchServerMemory();
             }
@@ -2197,7 +2631,6 @@ export class AgentPanel {
     if (this.unifiedMemory.knowledge.length === 0) {
       this.memoryBatchBtn?.classList.add('hidden');
       this.exitBatchMode();
-      // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
       this.memoryContentEl.innerHTML = `
         <div class="p-4 text-center text-muted text-xs">
           ${t('agent.knowledgeEmpty')}
@@ -2241,7 +2674,8 @@ export class AgentPanel {
             const meta = catBadges[k.category] || catBadges.note;
             const isSecret = k.category === 'credential' || isSensitiveKeyOrValue(k.key, k.value);
             const isRevealed = this.revealedSecretIds.has(k.id);
-            const displayValue = isSecret && !isRevealed ? '••••••••••••••••' : k.value;
+            const displayValue = isSecret && !isRevealed ? SECRET_MASK : k.value;
+            const valueTitle = isSecret ? '' : ` title="${escapeHtml(k.value)}"`;
             const isSelected = this.selectedKnowledgeIds.has(k.id);
 
             return `
@@ -2254,7 +2688,7 @@ export class AgentPanel {
                   }
                   <span class="px-1.5 py-0.5 rounded text-[10px] font-medium tracking-wide uppercase shrink-0 ${meta.tagClass}">${escapeHtml(meta.label)}</span>
                   <span class="font-mono font-semibold text-primary shrink-0 select-all">${escapeHtml(k.key)}:</span>
-                  <span class="font-mono text-muted group-hover:text-primary transition-colors truncate select-all flex-1 min-w-0" title="${escapeHtml(k.value)}">${escapeHtml(displayValue)}</span>
+                  <span class="agent-knowledge-value font-mono text-muted group-hover:text-primary transition-colors truncate select-all flex-1 min-w-0"${valueTitle}>${escapeHtml(displayValue)}</span>
                 </div>
                 <div class="flex items-center gap-0.5 shrink-0">
                   ${
@@ -2266,7 +2700,7 @@ export class AgentPanel {
                   `
                       : ''
                   }
-                  <button type="button" class="agent-knowledge-copy-btn text-muted hover:text-primary transition-colors p-1 rounded hover:bg-[var(--bg-hover)] cursor-pointer flex items-center justify-center" data-value="${escapeHtml(k.value)}" title="${t('agent.codeCopy')}">
+                  <button type="button" class="agent-knowledge-copy-btn text-muted hover:text-primary transition-colors p-1 rounded hover:bg-[var(--bg-hover)] cursor-pointer flex items-center justify-center" data-id="${k.id}" title="${t('agent.codeCopy')}">
                     <span class="material-symbols-outlined text-[15px]">content_copy</span>
                   </button>
                   ${
@@ -2310,8 +2744,8 @@ export class AgentPanel {
       })
       .join('');
 
-    // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
     this.memoryContentEl.innerHTML = groupsHtml;
+    this.memoryContentEl.scrollTop = scrollTop;
 
     this.memoryContentEl.querySelectorAll<HTMLElement>('.agent-knowledge-group-header').forEach((hdr) => {
       hdr.addEventListener('click', (e) => {
@@ -2319,12 +2753,10 @@ export class AgentPanel {
         if (target.closest('.agent-group-select-all')) return;
         const groupKey = hdr.dataset.group;
         if (!groupKey) return;
-        if (this.collapsedDateGroups.has(groupKey)) {
-          this.collapsedDateGroups.delete(groupKey);
-        } else {
-          this.collapsedDateGroups.add(groupKey);
-        }
-        this.renderMemoryContent();
+        const collapsed = !this.collapsedDateGroups.delete(groupKey);
+        if (collapsed) this.collapsedDateGroups.add(groupKey);
+        hdr.parentElement?.querySelector('.agent-knowledge-group-items')?.classList.toggle('hidden', collapsed);
+        hdr.querySelector('.material-symbols-outlined')?.classList.toggle('-rotate-90', collapsed);
       });
     });
 
@@ -2361,39 +2793,42 @@ export class AgentPanel {
     this.memoryContentEl.querySelectorAll<HTMLButtonElement>('.agent-secret-toggle-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const kId = Number(btn.dataset.id);
-        if (this.revealedSecretIds.has(kId)) {
-          this.revealedSecretIds.delete(kId);
-        } else {
-          this.revealedSecretIds.add(kId);
-        }
-        this.renderMemoryContent();
+        const entry = this.unifiedMemory.knowledge.find(({ id }) => id === kId);
+        const value = btn.closest('.agent-knowledge-item')?.querySelector('.agent-knowledge-value');
+        if (!entry || !value) return;
+        const revealed = !this.revealedSecretIds.delete(kId);
+        if (revealed) this.revealedSecretIds.add(kId);
+        value.textContent = revealed ? entry.value : SECRET_MASK;
+        btn.title = t(revealed ? 'agent.hideSecret' : 'agent.revealSecret');
+        const icon = btn.querySelector('.material-symbols-outlined');
+        if (icon) icon.textContent = revealed ? 'visibility_off' : 'visibility';
       });
     });
 
     this.memoryContentEl.querySelectorAll<HTMLButtonElement>('.agent-knowledge-copy-btn').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        const val = btn.dataset.value || '';
-        await copyTextToClipboard(val);
-        notify(t('agent.copySuccess'), { variant: 'success' });
+        const entry = this.unifiedMemory.knowledge.find(({ id }) => id === Number(btn.dataset.id));
+        if (entry && await copyTextToClipboard(entry.value)) notify(t('agent.copySuccess'), { variant: 'success' });
       });
     });
 
     this.memoryContentEl.querySelectorAll<HTMLButtonElement>('.agent-knowledge-delete-btn').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const kId = Number(btn.dataset.id);
-        if (!kId || !this.serverId) return;
+        const serverId = this.serverId;
+        if (!kId || !serverId) return;
         const ok = await confirmAction({
           title: t('common.delete'),
           message: t('agent.memoryDeleteConfirm'),
           variant: 'danger',
         });
-        if (!ok) return;
+        if (!ok || this.disposed || this.serverId !== serverId) return;
 
         try {
-          const res = await fetch(`/api/servers/${this.serverId}/knowledge/${kId}`, {
+          const res = await fetch(`/api/servers/${serverId}/knowledge/${kId}`, {
             method: 'DELETE',
           });
-          if (res.ok) {
+          if (res.ok && !this.disposed && this.serverId === serverId) {
             notify(t('agent.memoryDeleted'), { variant: 'success' });
             void this.fetchServerMemory();
           }
@@ -2417,7 +2852,6 @@ export class AgentPanel {
     if (!this.memoryAddFormContainerEl) return;
     this.memoryAddFormContainerEl.classList.remove('hidden');
 
-    // pi-lens-ignore: no-inner-html, ts-xss-dom-sink
     this.memoryAddFormContainerEl.innerHTML = `
       <form id="agent-add-knowledge-form" class="space-y-2">
         <div class="flex gap-2">
@@ -2459,7 +2893,8 @@ export class AgentPanel {
   }
 
   private async handleSaveKnowledge(): Promise<void> {
-    if (!this.serverId || !this.memoryAddFormContainerEl) return;
+    const serverId = this.serverId;
+    if (!serverId || !this.memoryAddFormContainerEl) return;
     const catSelect = this.memoryAddFormContainerEl.querySelector<HTMLSelectElement>('#agent-knowledge-category');
     const keyInput = this.memoryAddFormContainerEl.querySelector<HTMLInputElement>('#agent-knowledge-key');
     const valInput = this.memoryAddFormContainerEl.querySelector<HTMLTextAreaElement>('#agent-knowledge-value');
@@ -2472,15 +2907,15 @@ export class AgentPanel {
     if (!normalized.ok) return;
 
     try {
-      const res = await fetch(`/api/servers/${this.serverId}/knowledge`, {
+      const res = await fetch(`/api/servers/${serverId}/knowledge`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(normalized.value),
       });
 
-      if (res.ok) {
+      if (res.ok && !this.disposed && this.serverId === serverId) {
         notify(t('agent.memorySaved'), { variant: 'success' });
-        this.closeAddKnowledgeForm();
+        if (this.memoryAddFormContainerEl?.contains(valInput)) this.closeAddKnowledgeForm();
         void this.fetchServerMemory();
       }
     } catch {

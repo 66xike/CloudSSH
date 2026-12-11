@@ -1,10 +1,10 @@
-import { AgentPanel } from './agent/agent-panel';
+import { AgentPanel, type AgentReconnectCarryover } from './agent/agent-panel';
 import { copyTextToClipboard } from './clipboard';
 import { maskIPAddress } from './host-display';
 import { t } from './i18n';
 import { getNetworkQuality } from './network-quality';
 import { SFTPPanel } from './sftp-panel';
-import { SSHTerminal, type TerminalSelectionAnchor } from './terminal';
+import { SSHTerminal, type SSHHostInfo, type TerminalSelectionAnchor } from './terminal';
 import { notify } from './ui-feedback';
 
 export type TabState = 'connecting' | 'connected' | 'disconnected';
@@ -16,7 +16,7 @@ export interface TabInfo {
   sftpPanel: SFTPPanel | null;
   agentPanel: AgentPanel | null;
   containerEl: HTMLElement;
-  hostInfo?: { host: string; port: number; username?: string; serverId?: number };
+  hostInfo?: SSHHostInfo;
   state: TabState;
   cfLatency?: number;
   cfColo?: string;
@@ -96,7 +96,7 @@ export class TabManager {
 
   createTab(
     label: string,
-    hostInfo?: { host: string; port: number; username?: string; serverId?: number }
+    hostInfo?: SSHHostInfo
   ): TabInfo {
     const id = `tab-${++this.tabCounter}-${Date.now()}`;
 
@@ -116,6 +116,14 @@ export class TabManager {
     // 创建 SSHTerminal 实例（挂在内部包装器上）
     const terminal = new SSHTerminal(terminalInner.id);
 
+    terminal.setSessionConnectingHandler(() => {
+      const tab = this.tabs.get(id);
+      if (!tab) return;
+      tab.state = 'connecting';
+      this.renderTabBar();
+      if (this.activeTabId === id) this.updateStatusBar(tab);
+    });
+
     // 设置会话关闭回调
     terminal.setSessionClosedHandler((_event, willReconnect) => {
       const tab = this.tabs.get(id);
@@ -131,10 +139,13 @@ export class TabManager {
           tab.sftpPanel.dispose();
           tab.sftpPanel = null;
         }
-        // 清理该标签的 Agent 面板
+        // A transport interruption must not destroy the surviving Agent task UI.
         if (tab.agentPanel) {
-          tab.agentPanel.dispose();
-          tab.agentPanel = null;
+          if (willReconnect) tab.agentPanel.suspendConnection();
+          else {
+            tab.agentPanel.dispose();
+            tab.agentPanel = null;
+          }
         }
         tab.selectedText = '';
         tab.selectionAnchor = null;
@@ -143,9 +154,18 @@ export class TabManager {
     });
 
     // 设置 SSH 就绪回调：初始化 SFTP 面板 + Agent 面板
-    terminal.setSessionReadyHandler(() => {
+    terminal.setSessionReadyHandler((resumed = false) => {
       const tab = this.tabs.get(id);
       if (tab) {
+        let carryover: AgentReconnectCarryover | null = null;
+        if (!resumed && tab.agentPanel) {
+          carryover = tab.agentPanel.exportReconnectCarryover();
+          if (tab.agentPanel.hasActiveTask()) {
+            notify(t('agent.previousSessionEnded'), { variant: 'warning' });
+          }
+          tab.agentPanel.dispose();
+          tab.agentPanel = null;
+        }
         tab.state = 'connected';
         this.renderTabBar();
         if (this.activeTabId === id) {
@@ -162,7 +182,7 @@ export class TabManager {
         // 初始化 Agent 面板（仅登录用户）
         if (this.githubId !== null && !tab.agentPanel) {
           tab.agentPanel = new AgentPanel(
-            document.body, true, tab.hostInfo?.serverId, this.githubId
+            document.body, true, tab.hostInfo?.serverId, this.githubId, carryover
           );
           tab.agentPanel.render();
           tab.agentPanel.setWebSocketSend((data: string) =>
@@ -189,7 +209,14 @@ export class TabManager {
           // AgentPanel 展开/收起时触发终端重新适配尺寸
           tab.agentPanel.setLayoutChangeHandler(() => tab.terminal.fit());
           this.updateSelectionAction(tab);
+          const terminalVisible = !(
+            document.getElementById('terminal-section')?.classList.contains('hidden') ?? true
+          );
+          if (carryover?.wasVisible && this.activeTabId === tab.id && terminalVisible) {
+            tab.agentPanel.show();
+          }
         }
+        if (resumed) tab.agentPanel?.resumeConnection();
       }
     });
 
@@ -241,6 +268,23 @@ export class TabManager {
     return tab;
   }
 
+  /** Guard user navigation, never transport teardown. Revalidate identity/tab/panel after a dialog. */
+  runAfterTransferConfirmation(action: () => void, affected: TabInfo[] = [...this.tabs.values()], cancelled: () => void = () => {}): void {
+    const activeId = this.activeTabId;
+    const identity = this.githubId;
+    const snapshots = affected.map(tab => ({ tab, panel: tab.sftpPanel }));
+    const current = () => this.activeTabId === activeId && this.githubId === identity &&
+      snapshots.every(({ tab, panel }) => this.tabs.get(tab.id) === tab && tab.sftpPanel === panel);
+    const next = (index: number): void => {
+      if (!current()) { cancelled(); return; }
+      const snapshot = snapshots[index];
+      if (!snapshot) { action(); return; }
+      if (snapshot.panel) snapshot.panel.runAfterTransferConfirmation(() => next(index + 1), current, cancelled);
+      else next(index + 1);
+    };
+    next(0);
+  }
+
   // ==================== 切换标签 ====================
 
   switchTab(tabId: string): void {
@@ -252,6 +296,9 @@ export class TabManager {
     if (this.activeTabId && this.activeTabId !== tabId) {
       const prevTab = this.tabs.get(this.activeTabId);
       if (prevTab) {
+        prevTab.terminal.cancelPendingPaste();
+        prevTab.terminal.setRemoteCopyVisible(false);
+        prevTab.terminal.setMobileSelectionMode(false);
         prevTab.agentPanel?.rejectPendingConfirmation(false);
         prevTab.agentPanel?.hide();
         prevTab.containerEl.style.display = 'none';
@@ -265,8 +312,14 @@ export class TabManager {
     document.body.classList.toggle('agent-panel-open', tab.agentPanel?.isOpen ?? false);
     document.dispatchEvent(new Event('cloudssh:active-terminal-change'));
 
-    // Mount 并 fit 终端
+    // Hidden tabs can retain their buffers with the built-in renderer.
+    if (this.tabs.size > 4) {
+      for (const otherTab of this.tabs.values()) {
+        if (otherTab !== tab) otherTab.terminal.releaseWebglRenderer();
+      }
+    }
     tab.terminal.mount();
+    tab.terminal.setRemoteCopyVisible(true);
 
     // 更新状态栏
     this.updateStatusBar(tab);
@@ -424,14 +477,15 @@ export class TabManager {
     const selection = tab?.selectedText || '';
     if (!tab?.agentPanel || !selection.trim()) return false;
 
-    tab.sftpPanel?.hide();
-    const attached = tab.agentPanel.attachTerminalSelection(
-      selection,
-      this.getTerminalTargetLabel(tab)
-    );
-    if (attached) {
-      tab.terminal.clearSelection();
-    }
+    let attached = false;
+    this.runAfterTransferConfirmation(() => {
+      tab.sftpPanel?.hide();
+      attached = tab.agentPanel?.attachTerminalSelection(selection, this.getTerminalTargetLabel(tab)) ?? false;
+      if (attached) {
+        tab.terminal.setMobileSelectionMode(false);
+        tab.terminal.clearSelection();
+      }
+    }, [tab]);
     return attached;
   }
 
@@ -482,13 +536,13 @@ export class TabManager {
       tabEl.addEventListener('click', (e) => {
         // 如果点击的是关闭按钮，不触发切换
         if ((e.target as HTMLElement).closest('.tab-close')) return;
-        this.switchTab(tab.id);
+        if (this.activeTabId !== tab.id) this.runAfterTransferConfirmation(() => this.switchTab(tab.id));
       });
 
       // 关闭按钮
       closeBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        this.closeTab(tab.id);
+        this.runAfterTransferConfirmation(() => this.closeTab(tab.id), [tab]);
       });
 
       this.tabBarEl.appendChild(tabEl);
@@ -581,7 +635,14 @@ export class TabManager {
     }
   }
 
-  private showTabContextMenu(tab: TabInfo, x: number, y: number): void {
+  showActiveTabMenu(anchor: HTMLElement): void {
+    const tab = this.getActiveTab();
+    if (!tab) return;
+    const rect = anchor.getBoundingClientRect();
+    this.showTabContextMenu(tab, rect.right, rect.bottom, anchor);
+  }
+
+  private showTabContextMenu(tab: TabInfo, x: number, y: number, returnFocus?: HTMLElement): void {
     this.hideTabContextMenu();
 
     const menu = document.createElement('div');
@@ -604,30 +665,34 @@ export class TabManager {
       {
         label: t('terminal.duplicateTab'),
         icon: 'content_copy',
+        disabled: !tab.hostInfo?.serverId || this.githubId === null,
         action: () => {
-          this.onDuplicateTab?.(tab);
+          this.runAfterTransferConfirmation(() => this.onDuplicateTab?.(tab));
         },
       },
       {
         label: t('terminal.closeOtherTabs'),
         icon: 'close_fullscreen',
+        disabled: this.tabs.size <= 1,
         action: () => {
-          this.closeOtherTabs(tab.id);
+          this.runAfterTransferConfirmation(() => this.closeOtherTabs(tab.id));
         },
       },
       {
         label: t('terminal.closeTab'),
         icon: 'close',
         action: () => {
-          this.closeTab(tab.id);
+          this.runAfterTransferConfirmation(() => this.closeTab(tab.id), [tab]);
         },
         className: 'text-error',
       },
     ];
 
     for (const item of items) {
-      const itemEl = document.createElement('div');
-      itemEl.className = `flex items-center gap-2 px-3 py-1.5 hover:bg-surface-variant cursor-pointer ${item.className || ''}`;
+      const itemEl = document.createElement('button');
+      itemEl.type = 'button';
+      itemEl.disabled = item.disabled ?? false;
+      itemEl.className = `flex w-full text-left items-center gap-2 px-3 py-1.5 hover:bg-surface-variant cursor-pointer ${item.className || ''}`;
       itemEl.appendChild(this.createIcon(item.icon, '14px'));
       itemEl.appendChild(document.createTextNode(item.label));
       itemEl.addEventListener('click', (e) => {
@@ -638,7 +703,21 @@ export class TabManager {
       menu.appendChild(itemEl);
     }
 
+    menu.setAttribute('role', 'group');
+    menu.setAttribute('aria-label', t('terminal.tabActions'));
     document.body.appendChild(menu);
+    const viewport = window.visualViewport;
+    const left = viewport?.offsetLeft ?? 0;
+    const top = viewport?.offsetTop ?? 0;
+    menu.style.maxHeight = `${Math.max(44, (viewport?.height ?? window.innerHeight) - 16)}px`;
+    menu.style.overflowY = 'auto';
+    menu.style.left = `${Math.max(left + 8, Math.min(x, left + (viewport?.width ?? window.innerWidth) - menu.offsetWidth - 8))}px`;
+    menu.style.top = `${Math.max(top + 8, Math.min(y, top + (viewport?.height ?? window.innerHeight) - menu.offsetHeight - 8))}px`;
+    menu.addEventListener('keydown', event => {
+      if (event.key === 'Escape') { event.preventDefault(); this.hideTabContextMenu(); returnFocus?.focus(); }
+    });
+
+    if (returnFocus) menu.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
 
     const closeHandler = (e: MouseEvent) => {
       if (!menu.contains(e.target as Node)) {
@@ -648,7 +727,11 @@ export class TabManager {
     // capture 阶段挂载，确保菜单项等内部 stopPropagation 不影响包含性判断；
     // setTimeout(0) 避开部分平台 contextmenu 后紧跟的合成 click
     this.tabCtxCloseHandler = closeHandler;
-    setTimeout(() => document.addEventListener('click', closeHandler, true), 0);
+    setTimeout(() => {
+      if (this.tabCtxCloseHandler === closeHandler && menu.isConnected) {
+        document.addEventListener('click', closeHandler, true);
+      }
+    }, 0);
   }
 
   private hideTabContextMenu(): void {
@@ -735,6 +818,7 @@ export class TabManager {
         'w-2 h-2 bg-primary-container animate-pulse',
         t('terminal.connecting')
       );
+      this.setStatusIndicator(statusText, 'w-2 h-2 bg-surface-dot', t('auth.statusOffline'));
     } else {
       this.setStatusIndicator(termStatus, 'w-2 h-2 bg-[var(--error)]', t('terminal.disconnected'));
       this.setStatusIndicator(statusText, 'w-2 h-2 bg-surface-dot', t('auth.statusOffline'));
@@ -798,8 +882,10 @@ export class TabManager {
       tab.selectedText.trim() &&
       tab.selectionAnchor
     );
-    button.classList.toggle('hidden', !visible);
-    if (!visible || !tab?.selectionAnchor) return;
+    const mobileSelection = !!tab?.terminal.isMobileSelectionMode();
+    button.classList.toggle('hidden', !visible || mobileSelection);
+    document.getElementById('mobile-selection-ai-btn')?.classList.toggle('hidden', !visible || !mobileSelection);
+    if (!visible || mobileSelection || !tab?.selectionAnchor) return;
 
     const gap = 12;
     const viewportPadding = 8;

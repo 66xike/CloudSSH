@@ -1,6 +1,4 @@
-// 渲染模板中的 innerHTML 站点均带 `pi-lens-ignore: no-inner-html` 内联抑制：
-// 动态值均经 escapeHtml 转义或来自可信 i18n 词条，无用户输入直插；
-// GitHub Actions 质量门禁不含该规则（AGENTS.md #27）。
+// HTML 模板仅插入经 escapeHtml 转义的动态值或可信内置 i18n 词条。
 import { localizedApiError } from './api-errors';
 import { copyTextToClipboard } from './clipboard';
 import { t } from './i18n';
@@ -29,9 +27,12 @@ interface AuditEvent {
 }
 
 function escapeHtml(value: string): string {
-  const element = document.createElement('div');
-  element.textContent = value;
-  return element.innerHTML;
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function formatTime(value: number | null): string {
@@ -56,28 +57,41 @@ function formatShareStatus(status: string | undefined): string {
 function stripTerminalControls(value: string): string {
   return value
     // 本函数的目的即去除 ANSI 控制序列（OSC \x1b]... / CSI \x1b[...），正则中的控制字符为设计意图。
-    // pi-lens-ignore: lint/suspicious/noControlCharactersInRegex
     .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '')
-    // pi-lens-ignore: lint/suspicious/noControlCharactersInRegex
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
     .replace(/\r/g, '');
 }
 
 export class ShareManager {
   private serverId = 0;
+  private modal: HTMLElement | null = null;
+  private openController: AbortController | null = null;
+  private auditController: AbortController | null = null;
+  private listRequest = 0;
+  private previousFocus: HTMLElement | null = null;
   /** 面板当前处于分享列表视图还是审计详情视图 */
   private viewMode: 'list' | 'audit' = 'list';
   /** 进入审计详情前列表视图的滚动位置，返回时恢复 */
   private listScrollTop = 0;
 
   async open(serverId: number, serverName: string): Promise<void> {
+    this.close();
     this.serverId = serverId;
+    this.openController = new AbortController();
+    document.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('dialog[open]')) return;
+      event.preventDefault();
+      this.close();
+    }, { signal: this.openController.signal });
     this.ensureModal();
-    const modal = document.getElementById('share-manager-modal');
-    modal?.classList.remove('hidden');
-    modal?.classList.add('flex');
+    this.previousFocus = document.activeElement as HTMLElement | null;
+    this.modal!.classList.remove('hidden');
+    this.modal!.classList.add('flex');
+    this.modal!.querySelector<HTMLButtonElement>('button[data-share-close]')?.focus();
     const name = document.getElementById('share-manager-server');
     if (name) name.textContent = serverName;
+    const createButton = document.querySelector<HTMLButtonElement>('#share-create-btn');
+    if (createButton) createButton.disabled = false;
     // 每次打开弹窗都回到列表视图顶部，避免残留上次的审计详情与滚动位置
     this.listScrollTop = 0;
     this.showListView();
@@ -85,23 +99,24 @@ export class ShareManager {
   }
 
   private ensureModal(): void {
-    if (document.getElementById('share-manager-modal')) return;
+    if (this.modal) return;
     const modal = document.createElement('div');
+    this.modal = modal;
     modal.id = 'share-manager-modal';
-    modal.className = 'responsive-modal hidden fixed inset-0 z-[120] items-center justify-center';
+    modal.className = 'app-modal responsive-modal hidden fixed inset-0 z-[120] items-center justify-center';
     modal.setAttribute('role', 'dialog');
     modal.setAttribute('aria-modal', 'true');
-    // pi-lens-ignore: no-inner-html
+    modal.setAttribute('aria-labelledby', 'share-manager-title');
     modal.innerHTML = `
       <div class="modal-overlay absolute inset-0" data-share-close></div>
-      <div class="responsive-modal-panel cyber-box p-6 shadow-2xl relative z-10 w-full max-w-2xl mx-4 max-h-[85vh] overflow-y-auto custom-scrollbar">
-        <div class="flex items-center justify-between mb-5 pb-4 border-b border-dim">
-          <div>
-            <h2 class="text-sm font-bold text-primary">${t('share.manageTitle')}</h2>
+      <div class="app-modal__panel app-modal__inset responsive-modal-panel z-10 w-full max-w-2xl mx-4 max-h-[85vh] overflow-y-auto custom-scrollbar">
+        <header class="app-modal__header mb-5">
+          <div class="min-w-0">
+            <h2 id="share-manager-title" class="app-modal__title">${t('share.manageTitle')}</h2>
             <p id="share-manager-server" class="text-xs text-muted mt-1"></p>
           </div>
-          <button type="button" data-share-close class="panel-close-btn" aria-label="${t('common.close')}"><span class="material-symbols-outlined">close</span></button>
-        </div>
+          <button type="button" data-share-close class="app-modal__close" aria-label="${t('common.close')}"><span class="material-symbols-outlined" aria-hidden="true">close</span></button>
+        </header>
         <div id="share-list-view">
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4">
             <label class="text-xs text-muted">${t('share.linkExpiry')}
@@ -155,9 +170,6 @@ export class ShareManager {
     for (const element of modal.querySelectorAll('[data-share-close]')) {
       element.addEventListener('click', () => this.close());
     }
-    modal.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape') this.close();
-    });
     document
       .getElementById('share-create-btn')
       ?.addEventListener('click', () => void this.createShare());
@@ -167,9 +179,26 @@ export class ShareManager {
   }
 
   private close(): void {
-    const modal = document.getElementById('share-manager-modal');
-    modal?.classList.add('hidden');
-    modal?.classList.remove('flex');
+    this.openController?.abort();
+    this.openController = null;
+    this.auditController?.abort();
+    this.auditController = null;
+    this.modal?.classList.add('hidden');
+    this.modal?.classList.remove('flex');
+    const linkBox = this.modal?.querySelector('#share-created-link');
+    linkBox?.replaceChildren();
+    linkBox?.classList.add('hidden');
+    for (const element of this.modal?.querySelectorAll('#share-list, #share-audit-content, #share-audit-meta, #share-audit-actions') ?? []) {
+      element.replaceChildren();
+    }
+    this.previousFocus?.focus();
+    this.previousFocus = null;
+  }
+
+  dispose(): void {
+    this.close();
+    this.modal?.remove();
+    this.modal = null;
   }
 
   private getPanel(): HTMLElement | null {
@@ -193,6 +222,8 @@ export class ShareManager {
 
   /** 返回分享列表视图：恢复进入详情前的滚动位置。 */
   private showListView(): void {
+    this.auditController?.abort();
+    this.auditController = null;
     const listView = document.getElementById('share-list-view');
     const auditView = document.getElementById('share-audit-view');
     if (!listView || !auditView) return;
@@ -204,6 +235,8 @@ export class ShareManager {
   }
 
   private async createShare(): Promise<void> {
+    const signal = this.openController?.signal;
+    if (!signal) return;
     const button = document.getElementById('share-create-btn') as HTMLButtonElement | null;
     const expiresInMinutes = Number(
       (document.getElementById('share-expiry') as HTMLSelectElement).value
@@ -220,18 +253,19 @@ export class ShareManager {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ expiresInMinutes, maxSessionMinutes, auditRetentionDays }),
+        signal,
       });
       const payload = (await response.json().catch(() => ({}))) as {
         url?: string;
         expiresAt?: number;
         error?: string;
       };
+      if (signal.aborted) return;
       if (!response.ok || !payload.url)
         throw new Error(localizedApiError(payload, 'share.createFailed'));
       const linkBox = document.getElementById('share-created-link');
       if (linkBox) {
         linkBox.classList.remove('hidden');
-        // pi-lens-ignore: no-inner-html
         linkBox.innerHTML = `
           <p class="text-xs text-muted mb-2">${t('share.copyOnce')}</p>
           <div class="flex gap-2">
@@ -243,6 +277,7 @@ export class ShareManager {
         (document.getElementById('share-created-url') as HTMLInputElement).value = payload.url;
         document.getElementById('share-copy-btn')?.addEventListener('click', async () => {
           const copied = await copyTextToClipboard(payload.url!);
+          if (signal.aborted) return;
           notify(copied ? t('share.copied') : t('terminal.copyFailed'), {
             variant: copied ? 'success' : 'danger',
           });
@@ -250,25 +285,27 @@ export class ShareManager {
       }
       await this.loadShares();
     } catch (error) {
+      if (signal.aborted) return;
       notify(error instanceof Error ? error.message : t('share.createFailed'), {
         variant: 'danger',
       });
     } finally {
-      if (button) button.disabled = false;
+      if (button && !signal.aborted) button.disabled = false;
     }
   }
 
   private async loadShares(): Promise<void> {
+    const signal = this.openController?.signal;
     const container = document.getElementById('share-list');
-    if (!container) return;
-    // pi-lens-ignore: no-inner-html
+    if (!signal || !container) return;
+    const request = ++this.listRequest;
     container.innerHTML = `<p class="text-xs text-muted">${t('common.loading')}</p>`;
     try {
-      const response = await fetch(`/api/servers/${this.serverId}/shares`);
+      const response = await fetch(`/api/servers/${this.serverId}/shares`, { signal });
       const shares = (await response.json()) as ShareSummary[] & { error?: string };
+      if (signal.aborted || request !== this.listRequest) return;
       if (!response.ok) throw new Error(localizedApiError(shares, 'share.loadFailed'));
       if (shares.length === 0) {
-        // pi-lens-ignore: no-inner-html
         container.innerHTML = `<p class="text-xs text-muted">${t('share.none')}</p>`;
         return;
       }
@@ -288,7 +325,6 @@ export class ShareManager {
               <p class="text-[10px] text-dim mt-1">${t('share.auditRemovalHint')}</p>
             </details>`
           : '';
-      // pi-lens-ignore: no-inner-html
       container.innerHTML =
         cleanupSection +
         visible
@@ -320,12 +356,14 @@ export class ShareManager {
         button.addEventListener('click', () => void this.revokeShare(shareId));
       }
     } catch (error) {
-      // pi-lens-ignore: no-inner-html
+      if (signal.aborted || request !== this.listRequest) return;
       container.innerHTML = `<p class="text-xs text-error">${escapeHtml(error instanceof Error ? error.message : t('share.loadFailed'))}</p>`;
     }
   }
 
   private async revokeShare(shareId: string): Promise<void> {
+    const signal = this.openController?.signal;
+    if (!signal) return;
     const confirmed = await confirmAction({
       title: t('share.revokeTitle'),
       message: t('share.revokeMessage'),
@@ -333,24 +371,34 @@ export class ShareManager {
       cancelText: t('common.cancel'),
       variant: 'danger',
     });
-    if (!confirmed) return;
-    const response = await fetch(`/api/shares/${encodeURIComponent(shareId)}`, {
-      method: 'DELETE',
-    });
-    if (!response.ok) {
-      const error = (await response.json().catch(() => ({}))) as { error?: string };
-      notify(error.error || t('share.revokeFailed'), { variant: 'danger' });
-      return;
+    if (!confirmed || signal.aborted) return;
+    try {
+      const response = await fetch(`/api/shares/${encodeURIComponent(shareId)}`, {
+        method: 'DELETE',
+        signal,
+      });
+      if (!response.ok) {
+        const error = (await response.json().catch(() => ({}))) as { error?: string };
+        throw new Error(localizedApiError(error, 'share.revokeFailed'));
+      }
+      if (signal.aborted) return;
+      notify(t('share.revoked'), { variant: 'success' });
+      await this.loadShares();
+    } catch (error) {
+      if (!signal.aborted) {
+        notify(error instanceof Error ? error.message : t('share.revokeFailed'), { variant: 'danger' });
+      }
     }
-    notify(t('share.revoked'), { variant: 'success' });
-    await this.loadShares();
   }
 
   private async loadAudit(shareId: string, trigger?: HTMLButtonElement): Promise<void> {
     const content = document.getElementById('share-audit-content');
     const meta = document.getElementById('share-audit-meta');
     const actions = document.getElementById('share-audit-actions');
-    if (!content || !meta || !actions) return;
+    if (!this.openController || !content || !meta || !actions) return;
+    this.auditController?.abort();
+    this.auditController = new AbortController();
+    const { signal } = this.auditController;
     // 点击后立即禁用按钮并切换视图展示加载占位，消除长列表下“点击无响应”的错觉
     const triggerLabel = trigger?.textContent ?? null;
     if (trigger) {
@@ -359,13 +407,12 @@ export class ShareManager {
     }
     // 先重置上次内容再切换视图，避免旧审计数据闪现
     meta.textContent = '';
-    // pi-lens-ignore: no-inner-html
     actions.innerHTML = '';
-    // pi-lens-ignore: no-inner-html
     content.innerHTML = `<p class="text-xs text-muted">${t('common.loading')}</p>`;
     this.showAuditView();
     try {
-      const { share, events } = await this.fetchAllAudit(shareId);
+      const { share, events } = await this.fetchAllAudit(shareId, signal);
+      if (signal.aborted) return;
       const output = stripTerminalControls(
         events
           .filter((event) => event.eventType === 'terminal.output')
@@ -376,12 +423,10 @@ export class ShareManager {
       const canPurge =
         share?.status === 'closed' || share?.status === 'revoked' || share?.status === 'expired';
       meta.textContent = `${formatShareStatus(share?.status)} · ${Math.ceil((share?.auditBytes || 0) / 1024)} KiB`;
-      // pi-lens-ignore: no-inner-html
       actions.innerHTML = `
         <button type="button" data-audit-export class="cyber-button px-2 py-1 text-[10px]">${t('share.auditExport')}</button>
         ${canPurge ? `<button type="button" data-audit-purge class="cyber-button px-2 py-1 text-[10px] text-error">${t('share.auditPurge')}</button>` : ''}
       `;
-      // pi-lens-ignore: no-inner-html
       content.innerHTML = `
         <div class="space-y-1 mb-4 max-h-64 overflow-y-auto custom-scrollbar">
           ${structured.map((event) => `<div class="text-[10px] text-muted"><span class="text-dim">${escapeHtml(formatTime(event.occurredAt))}</span> ${escapeHtml(this.describeEvent(event))}</div>`).join('') || `<p class="text-xs text-muted">${t('share.auditNone')}</p>`}
@@ -396,7 +441,7 @@ export class ShareManager {
         button.addEventListener('click', () => void this.purgeAudit(shareId));
       }
     } catch (error) {
-      // pi-lens-ignore: no-inner-html
+      if (signal.aborted) return;
       content.innerHTML = `<p class="text-xs text-error">${escapeHtml(error instanceof Error ? error.message : t('share.auditFailed'))}</p>`;
     } finally {
       if (trigger) {
@@ -407,7 +452,7 @@ export class ShareManager {
   }
 
   /** 拉取指定分享的全部审计事件、清理记录与元信息（分页聚合）。 */
-  private async fetchAllAudit(shareId: string): Promise<{
+  private async fetchAllAudit(shareId: string, signal: AbortSignal): Promise<{
     share: { status: string; auditBytes: number } | null;
     events: AuditEvent[];
     removals: Array<{ occurredAt: number; eventType: string }>;
@@ -419,7 +464,8 @@ export class ShareManager {
     let hasMore = true;
     while (hasMore && events.length < 5000) {
       const response = await fetch(
-        `/api/shares/${encodeURIComponent(shareId)}/audit?after=${after}&limit=500`
+        `/api/shares/${encodeURIComponent(shareId)}/audit?after=${after}&limit=500`,
+        { signal }
       );
       const payload = (await response.json().catch(() => ({}))) as {
         share?: { status: string; auditBytes: number };
@@ -445,8 +491,11 @@ export class ShareManager {
 
   /** 导出全部审计事件为 JSON 归档（含生命周期与终端输出原文）。 */
   private async exportAudit(shareId: string): Promise<void> {
+    const signal = this.auditController?.signal;
+    if (!signal) return;
     try {
-      const { share, events, removals } = await this.fetchAllAudit(shareId);
+      const { share, events, removals } = await this.fetchAllAudit(shareId, signal);
+      if (signal.aborted) return;
       const payload = {
         app: 'CloudSSH',
         kind: 'share-audit-export',
@@ -469,12 +518,14 @@ export class ShareManager {
       anchor.remove();
       URL.revokeObjectURL(url);
     } catch {
-      notify(t('share.auditFailed'), { variant: 'danger' });
+      if (!signal.aborted) notify(t('share.auditFailed'), { variant: 'danger' });
     }
   }
 
   /** 清空终态会话的全部审计明细（服务端写入墓碑，不可恢复）。 */
   private async purgeAudit(shareId: string): Promise<void> {
+    const signal = this.auditController?.signal;
+    if (!signal) return;
     const confirmed = await confirmAction({
       title: t('share.auditPurgeTitle'),
       message: t('share.auditPurgeMessage'),
@@ -482,23 +533,25 @@ export class ShareManager {
       cancelText: t('common.cancel'),
       variant: 'danger',
     });
-    if (!confirmed) return;
+    if (!confirmed || signal.aborted) return;
     try {
       const response = await fetch(`/api/shares/${encodeURIComponent(shareId)}/audit`, {
         method: 'DELETE',
+        signal,
       });
       const payload = (await response.json().catch(() => ({}))) as { error?: string };
+      if (signal.aborted) return;
       if (!response.ok) throw new Error(localizedApiError(payload, 'share.auditPurgeFailed'));
       notify(t('share.auditPurged'), { variant: 'success' });
       // 清理等同删除效果：返回列表视图并刷新，隐藏该分享的查看入口
       const content = document.getElementById('share-audit-content');
       if (content) {
-        // pi-lens-ignore: no-inner-html
         content.innerHTML = '';
       }
       this.showListView();
       await this.loadShares();
     } catch (error) {
+      if (signal.aborted) return;
       notify(error instanceof Error ? error.message : t('share.auditPurgeFailed'), {
         variant: 'danger',
       });

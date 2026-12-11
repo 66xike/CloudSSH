@@ -1,7 +1,7 @@
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { expect, test } from './fixtures';
-import { blockOptionalThirdPartyAssets } from './helpers';
+import { blockOptionalThirdPartyAssets, mockSocketURL } from './helpers';
 import { mockThemeLibrary } from './theme-mocks';
 
 const server = {
@@ -70,7 +70,9 @@ test('内置主题切换 UI 风格但保持服务器列表结构稳定', async (
   await expect(card).toHaveCSS('border-radius', '21px');
   await expect(terminalSelector).toHaveValue('liquid-glass');
   expect(
-    await page.evaluate(() => getComputedStyle(document.body, '::before').backgroundImage)
+    await page.locator('.app-background').evaluate((layer) =>
+      getComputedStyle(layer, '::before').backgroundImage
+    )
   ).toContain('radial-gradient');
 });
 
@@ -118,8 +120,8 @@ test('云端主题恢复不阻塞用户空间首屏，并避免覆盖加载期�
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'standard-light');
 });
 
-test('终端四周留白按形状收窄并为圆角保留安全间距', async ({ page }) => {
-  const wsUrl = encodeURIComponent('ws://127.0.0.1:4173/fake');
+test('终端四周留白按形状收窄并为圆角保留安全间距', async ({ page, baseURL }) => {
+  const wsUrl = encodeURIComponent(mockSocketURL('/fake', baseURL));
   await page.goto(`/?wsUrl=${wsUrl}&name=ThemePreview&host=127.0.0.1&port=22`);
 
   const selector = page.locator('#theme-selector');

@@ -1,14 +1,15 @@
-// 渲染模板中的 innerHTML 站点均带 `pi-lens-ignore: no-inner-html` 内联抑制：
-// 动态值均经 escapeHtml 转义或来自可信 i18n 词条，无用户输入直插；
-// GitHub Actions 质量门禁不含该规则（AGENTS.md #27）。
+// HTML 模板仅插入经 escapeHtml 转义的动态值或可信内置 i18n 词条。
+import type { AppConfig } from './app-bootstrap';
 import { onLocaleChange, t, translateDocument } from './i18n';
 import { openAdminHashGeneratorDialog } from './admin-hash-generator';
-import { loadKnownFingerprint } from './known-hosts';
+import { loadKnownHost } from './known-hosts';
 import { parsePort } from './port';
-import { preparePrivateKey } from './private-key-import';
+import { bindPrivateKeyFile, preparePrivateKey } from './private-key-import';
 import { stretchAdminPassword } from './password-stretch';
 import { populateRegionSelect } from './regions';
-import type { TabManager } from './tab-manager';
+import { requestCloudflareSshCertificate } from './cf-ssh-ca';
+import type { TabInfo } from './tab-manager';
+import type { SSHHostInfo } from './terminal';
 import { type ColorScheme, getActiveColorScheme, onColorSchemeChange } from './theme';
 import { notify } from './ui-feedback';
 
@@ -66,8 +67,10 @@ async function decryptCredentials(
 }
 
 export interface ConnectionFormOptions {
-  /** 获取 TabManager 实例 */
-  getTabManager: () => TabManager;
+  /** 首屏已经确认的运行时配置，禁止先渲染匿名表单再异步替换。 */
+  config: AppConfig;
+  openTerminal: (label: string, hostInfo: SSHHostInfo) => TabInfo;
+  closeTerminal: (id: string) => void;
 }
 
 export class ConnectionForm {
@@ -83,7 +86,7 @@ export class ConnectionForm {
 
   constructor(options: ConnectionFormOptions) {
     this.options = options;
-    this.render();
+    this.renderConfiguredForm(options.config);
     onColorSchemeChange((colorScheme) => {
       if (
         this.turnstileEnabled &&
@@ -94,8 +97,6 @@ export class ConnectionForm {
         this.renderTurnstile();
       }
     });
-    this.loadSavedCredentials();
-    this.checkTurnstileConfig();
     onLocaleChange(() => {
       const select = document.getElementById('anon-region') as HTMLSelectElement | null;
       if (select) populateRegionSelect(select, select.value);
@@ -103,75 +104,53 @@ export class ConnectionForm {
     });
   }
 
-  private async checkTurnstileConfig(): Promise<void> {
-    try {
-      const response = await fetch('/api/config');
-      const config = (await response.json()) as {
-        turnstileEnabled: boolean;
-        sitekey: string;
-        githubAuthEnabled: boolean;
-        githubAuthRequired: boolean;
-        authMode?: 'password' | 'cf_access' | 'github' | 'anonymous';
-        passwordAuth?: { kdf: string; iterations: number; salt: string } | null;
-        passwordHashInvalid?: boolean;
+  private renderConfiguredForm(config: AppConfig): void {
+    this.turnstileEnabled = config.turnstileEnabled;
+    this.turnstileSitekey = config.sitekey || '';
+    this.cfSshCaEnabled = config.authMode === 'cf_access';
+
+    if ((config.authMode === 'password' || config.adminBoundPasswordEnabled === true) && config.passwordAuth) {
+      this.passwordAuthParams = {
+        iterations: config.passwordAuth.iterations, salt: config.passwordAuth.salt,
       };
-      this.turnstileEnabled = config.turnstileEnabled;
-      this.turnstileSitekey = config.sitekey;
-
-      // Cloudflare Access 模式：由 Cloudflare 边缘网关接管身份，不渲染外部登录表单
-      if (config.authMode === 'cf_access') {
-        return;
-      }
-
-      // 单管理员密码模式：登录入口整体替换（与 GitHub 入口互斥，不并列展示）。
-      // 哈希损坏 → fail closed 错误面板（与后端坏哈希拒绝登录的语义对齐）
-      if (config.authMode === 'password') {
-        if (config.passwordHashInvalid || !config.passwordAuth) {
-          this.renderAdminHashInvalid();
-          return;
-        }
-        this.passwordAuthParams = {
-          iterations: config.passwordAuth.iterations,
-          salt: config.passwordAuth.salt,
-        };
-        if (config.githubAuthRequired) {
-          this.renderAdminAuthRequired();
-          return;
-        }
-        if (this.turnstileEnabled && this.turnstileSitekey) {
-          this.renderTurnstile();
-        }
-        this.renderAdminLoginButton();
-        return;
-      }
-
-      if (config.githubAuthRequired) {
-        this.renderGitHubAuthRequired(config.githubAuthEnabled);
-        return;
-      }
-      if (this.turnstileEnabled && this.turnstileSitekey) {
-        this.renderTurnstile();
-      }
-      // 渲染 GitHub 登录按钮（仅当 OAuth 已配置时）
-      if (config.githubAuthEnabled) {
-        this.renderGitHubLoginButton();
-      }
-      // 入口可见性（模式感知）：仅匿名模式（未配置任何登录方式）保留页脚入口——
-      // 密码模式的自然受众，保持零配置可发现性；GitHub 模式隐藏入口（升级后
-      // 界面零变化），切换密码模式经 #password-setup 路由（README 引导）
-      if (config.authMode === 'anonymous') {
-        this.renderAdminHashGenEntry();
-      }
-    } catch {
-      // Config endpoint not available, skip Turnstile
     }
+    // Select the final panel before creating any credential inputs or reading local history.
+    if (config.authMode === 'password') {
+      if (config.passwordHashInvalid || !config.passwordAuth) {
+        this.renderAdminHashInvalid();
+        return;
+      }
+    }
+    if (config.authMode !== 'cf_access' && config.githubAuthRequired) {
+      if (this.passwordAuthParams) this.renderAdminAuthRequired(config.githubAuthEnabled);
+      else this.renderGitHubAuthRequired(config.githubAuthEnabled);
+      return;
+    }
+
+    this.render();
+    this.applyCfSshCaAvailability();
+    void this.loadSavedCredentials();
+    if (this.cfSshCaEnabled && config.cfAccessEmail) {
+      const badge = document.getElementById('cf-ca-access-badge');
+      const emailSpan = document.getElementById('cf-ca-access-email');
+      if (badge && emailSpan) {
+        emailSpan.textContent = t('auth.cfAccessDetected', { email: config.cfAccessEmail });
+        badge.classList.remove('hidden');
+      }
+    }
+
+    // Access owns its external login flow; preserve the existing SSH CA form behavior.
+    if (config.authMode === 'cf_access') return;
+    if (this.turnstileEnabled && this.turnstileSitekey) this.renderTurnstile();
+    this.renderLoginButtons(config.githubAuthEnabled);
+    // GitHub deployments keep the existing #password-setup-only generator entry.
+    if (config.authMode === 'anonymous') this.renderAdminHashGenEntry();
   }
 
   private renderGitHubAuthRequired(githubAuthEnabled: boolean): void {
     const container = document.getElementById('connection-form-container');
     if (!container) return;
 
-    // pi-lens-ignore: no-inner-html
     container.innerHTML = `
       <div class="flex min-h-[320px] flex-col items-center justify-center gap-5 px-4 text-center" id="github-auth-required-panel">
         <span class="material-symbols-outlined text-[var(--accent)]" style="font-size: 42px;" aria-hidden="true">lock</span>
@@ -211,17 +190,23 @@ export class ConnectionForm {
 
   // ==================== 单管理员密码登录 UI ====================
 
-  /** 密码模式下 GitHub 入口的位置整体替换为管理员登录按钮（同一挂载点） */
-  private renderAdminLoginButton(): void {
+  private renderLoginButtons(github: boolean): void {
+    if (github) this.renderGitHubLoginButton();
+    if (this.passwordAuthParams) this.renderAdminLoginButton(github);
+  }
+
+  private renderAdminLoginButton(append = false): void {
     const placeholder = document.getElementById('github-login-placeholder');
     if (!placeholder) return;
 
-    placeholder.innerHTML = `
+    if (!append) placeholder.replaceChildren();
+    else placeholder.classList.add('flex', 'flex-wrap', 'items-center', 'justify-center', 'gap-2');
+    placeholder.insertAdjacentHTML('beforeend', `
       <button type="button" id="admin-login-btn" class="github-login-btn text-[11px] font-bold tracking-[0.1em] text-muted hover:text-primary transition-all cursor-pointer flex items-center gap-1.5 bg-transparent border border-dim px-3 py-1 hover:border-[var(--accent)]">
         <span class="material-symbols-outlined" style="font-size: 14px;" aria-hidden="true">admin_panel_settings</span>
         <span data-i18n="auth.adminLogin">管理员登录</span>
       </button>
-    `;
+    `);
     translateDocument(placeholder);
 
     document.getElementById('admin-login-btn')?.addEventListener('click', () => {
@@ -229,24 +214,23 @@ export class ConnectionForm {
     });
   }
 
-  /** REQUIRE_GITHUB_AUTH=true 且密码模式：强制登录面板（文案替换为管理员语义） */
-  private renderAdminAuthRequired(): void {
+  /** REQUIRE_AUTH=true 且密码模式：强制登录面板（文案替换为管理员语义） */
+  private renderAdminAuthRequired(github: boolean): void {
     const container = document.getElementById('connection-form-container');
     if (!container) return;
 
-    // pi-lens-ignore: no-inner-html
     container.innerHTML = `
       <div class="flex min-h-[320px] flex-col items-center justify-center gap-5 px-4 text-center" id="admin-auth-required-panel">
         <span class="material-symbols-outlined text-[var(--accent)]" style="font-size: 42px;" aria-hidden="true">lock</span>
         <div class="space-y-2">
           <h2 class="text-sm font-bold tracking-[0.1em] text-on-surface" data-i18n="auth.adminRequired">此 CloudSSH 实例需要管理员登录</h2>
-          <p class="mx-auto max-w-md text-xs leading-6 text-muted" data-i18n="auth.adminRequiredHint">请使用管理员密码登录后使用 SSH 和账号功能。</p>
+          <p class="mx-auto max-w-md text-xs leading-6 text-muted" data-i18n="${github ? 'auth.adminBinding.dualLogin' : 'auth.adminRequiredHint'}"></p>
         </div>
         <span id="github-login-placeholder"></span>
       </div>
     `;
     translateDocument(container);
-    this.renderAdminLoginButton();
+    this.renderLoginButtons(github);
   }
 
   /** 坏哈希 fail closed 错误面板（后端同样拒绝登录，前端同步呈现原因） */
@@ -254,7 +238,6 @@ export class ConnectionForm {
     const container = document.getElementById('connection-form-container');
     if (!container) return;
 
-    // pi-lens-ignore: no-inner-html
     container.innerHTML = `
       <div class="flex min-h-[320px] flex-col items-center justify-center gap-5 px-4 text-center">
         <span class="material-symbols-outlined text-error" style="font-size: 42px;" aria-hidden="true">report</span>
@@ -303,27 +286,23 @@ export class ConnectionForm {
     const titleId = `admin-login-title-${sequence}`;
     const dialog = document.createElement('dialog');
     dialog.id = 'admin-login-dialog';
-    dialog.className = 'auth-challenge-dialog';
+    dialog.className = 'app-modal app-modal--motion auth-challenge-dialog';
     dialog.setAttribute('aria-labelledby', titleId);
     dialog.setAttribute('aria-modal', 'true');
 
     const form = document.createElement('form');
-    form.className = 'auth-challenge-dialog__panel';
+    form.className = 'app-modal__panel app-modal__inset auth-challenge-dialog__panel';
     form.method = 'dialog';
     form.noValidate = true;
 
-    const accent = document.createElement('div');
-    accent.className = 'auth-challenge-dialog__accent';
-    accent.setAttribute('aria-hidden', 'true');
-
-    const header = document.createElement('div');
-    header.className = 'auth-challenge-dialog__header';
+    const header = document.createElement('header');
+    header.className = 'app-modal__header';
     const icon = document.createElement('span');
-    icon.className = 'auth-challenge-dialog__icon material-symbols-outlined';
+    icon.className = 'app-modal__icon auth-challenge-dialog__icon material-symbols-outlined';
     icon.textContent = 'admin_panel_settings';
     icon.setAttribute('aria-hidden', 'true');
     const title = document.createElement('h2');
-    title.className = 'auth-challenge-dialog__title';
+    title.className = 'app-modal__title';
     title.textContent = t('auth.adminLoginTitle');
     title.id = titleId;
     header.append(icon, title);
@@ -376,7 +355,7 @@ export class ConnectionForm {
     submitButton.textContent = t('auth.adminLoginSubmit');
     actions.append(cancelButton, submitButton);
 
-    form.append(accent, header, label, passwordInput, turnstileContainer, errorText, actions);
+    form.append(header, label, passwordInput, turnstileContainer, errorText, actions);
     dialog.appendChild(form);
     document.body.appendChild(dialog);
 
@@ -494,7 +473,10 @@ export class ConnectionForm {
       }
       this.adminDialogTurnstileId = null;
     }
-    document.getElementById('admin-login-dialog')?.remove();
+    const dialog = document.getElementById('admin-login-dialog');
+    const passwordInput = dialog?.querySelector<HTMLInputElement>('input[type="password"]');
+    if (passwordInput) passwordInput.value = '';
+    dialog?.remove();
   }
 
   private renderTurnstile(): void {
@@ -545,18 +527,17 @@ export class ConnectionForm {
   private render(): void {
     const container = document.getElementById('connection-form-container')!;
 
-    // pi-lens-ignore: no-inner-html
     container.innerHTML = `
       <form class="space-y-6" id="connection-form">
-        <div class="grid grid-cols-1 sm:grid-cols-4 gap-4">
-          <div class="sm:col-span-3">
+        <div class="ssh-endpoint-fields">
+          <div class="ssh-host-field">
             <label for="host" class="block text-xs font-bold tracking-[0.1em] text-muted mb-2" data-i18n="auth.host">主机地址</label>
             <div class="flex items-center">
               <span class="text-muted mr-2">&gt;</span>
                <input id="host" class="terminal-input text-[13px]" placeholder="192.168.1.1 or 2001:db8::1" type="text" required>
             </div>
           </div>
-          <div class="sm:col-span-1">
+          <div class="ssh-port-field">
             <label for="port" class="block text-xs font-bold tracking-[0.1em] text-muted mb-2" data-i18n="auth.port">端口</label>
             <div class="flex items-center">
               <span class="text-muted mr-2">:</span>
@@ -576,26 +557,32 @@ export class ConnectionForm {
           <div class="flex gap-2 mb-3">
             <button type="button" id="auth-tab-password" class="auth-tab auth-tab-active px-3 py-1 text-[11px] font-bold tracking-[0.1em] cursor-pointer transition-all" data-i18n="common.password">密码</button>
             <button type="button" id="auth-tab-key" class="auth-tab px-3 py-1 text-[11px] font-bold tracking-[0.1em] cursor-pointer transition-all" data-i18n="common.privateKey">私钥</button>
+            <button type="button" id="auth-tab-cf-ca" class="auth-tab hidden px-3 py-1 text-[11px] font-bold tracking-[0.1em] cursor-pointer transition-all" data-i18n="auth.cfSshCa">Cloudflare CA</button>
             <button type="button" id="auth-tab-none" class="auth-tab px-3 py-1 text-[11px] font-bold tracking-[0.1em] cursor-pointer transition-all" data-i18n="auth.none"></button>
           </div>
           <p id="auth-none-section" class="text-xs text-muted" style="display:none;" data-i18n="auth.noneHint"></p>
+          <div id="auth-cf-ca-section" style="display:none;" class="space-y-3">
+            <div>
+              <label for="cf-ca-team" class="block text-[11px] font-bold tracking-[0.1em] text-muted mb-1" data-i18n="auth.cfTeamName">Zero Trust 团队标识</label>
+              <div class="flex items-center">
+                <span class="material-symbols-outlined text-muted mr-2" style="font-size: 16px;">verified_user</span>
+                <input id="cf-ca-team" class="terminal-input text-[13px]" data-i18n-placeholder="auth.cfTeamNamePlaceholder" placeholder="mycompany" type="text" autocomplete="off">
+              </div>
+            </div>
+            <div id="cf-ca-access-badge" class="hidden text-[11px] text-[var(--accent)] flex items-center gap-1.5 p-2 border border-dim bg-surface/40">
+              <span class="material-symbols-outlined" style="font-size: 14px;">check_circle</span>
+              <span id="cf-ca-access-email"></span>
+            </div>
+          </div>
           <div id="auth-password-section">
             <div class="flex items-center">
               <span class="material-symbols-outlined text-muted mr-2" style="font-size: 16px;">key</span>
-              <input id="password" class="terminal-input text-[13px]" placeholder="••••••••" type="password" data-i18n-aria-label="common.password" aria-label="密码" aria-describedby="auth-password-hint">
+              <input id="password" class="terminal-input text-[13px]" placeholder="••••••••" type="password" data-i18n-aria-label="common.password" aria-label="密码">
             </div>
-            <p id="auth-password-hint" class="text-xs text-muted mt-2" data-i18n="auth.passwordHint"></p>
           </div>
           <div id="auth-key-section" style="display:none;">
             <textarea id="private-key" class="terminal-input text-[11px] w-full" rows="5" data-i18n-placeholder="auth.keyPlaceholder" data-i18n-aria-label="common.privateKey" aria-label="私钥" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----&#10;...粘贴私钥内容...&#10;-----END OPENSSH PRIVATE KEY-----" style="resize:vertical;border:1px solid var(--border-strong);padding:8px;"></textarea>
-            <div class="flex items-center gap-2 mt-2">
-              <label for="private-key-file" class="text-[11px] text-muted hover:text-primary cursor-pointer flex items-center gap-1 border border-dim px-2 py-1 hover:border-[var(--accent)] transition-all">
-                <span class="material-symbols-outlined" style="font-size: 14px;">upload_file</span>
-                <span data-i18n="auth.chooseKeyFile">选择密钥文件</span>
-              </label>
-              <input type="file" id="private-key-file" accept=".pem,.key,.txt,.pub" class="hidden">
-              <span id="file-name" class="text-[10px] text-muted truncate"></span>
-            </div>
+            <div id="anon-key-picker" class="flex items-center gap-2 mt-2"></div>
           </div>
         </div>
         <div id="turnstile-container" style="display:none;">
@@ -650,46 +637,42 @@ export class ConnectionForm {
     document.getElementById('auth-tab-key')!.addEventListener('click', () => {
       this.setAuthMode('key');
     });
+    document.getElementById('auth-tab-cf-ca')!.addEventListener('click', () => {
+      this.setAuthMode('cf_ca');
+    });
     document.getElementById('auth-tab-none')!.addEventListener('click', () => {
       this.setAuthMode('none');
     });
 
-    // File upload for private key
-    const fileInput = document.getElementById('private-key-file') as HTMLInputElement;
-    const fileNameSpan = document.getElementById('file-name');
-
-    fileInput.addEventListener('change', async (e) => {
-      const file = (e.target as HTMLInputElement).files?.[0];
-      if (!file) return;
-
-      try {
-        const content = await file.text();
-        const privateKeyTextarea = document.getElementById('private-key') as HTMLTextAreaElement;
-        privateKeyTextarea.value = content;
-        if (fileNameSpan) {
-          fileNameSpan.textContent = file.name;
-        }
-      } catch (error) {
-        notify(t('auth.readKeyFailed') + ' ' + (error instanceof Error ? error.message : ''), {
-          title: t('auth.readKeyTitle'),
-          variant: 'danger',
-        });
-      }
-
-      // Reset file input
-      fileInput.value = '';
-    });
+    this.resetKeyPicker = bindPrivateKeyFile(document.getElementById('anon-key-picker')!,
+      document.querySelector<HTMLTextAreaElement>('#private-key')!, 'private-key-file');
   }
 
-  private authMode: 'password' | 'key' | 'none' = 'password';
+  private authMode: 'password' | 'key' | 'none' | 'cf_ca' = 'password';
+  private connectionGeneration = 0;
+  private resetKeyPicker?: () => void;
+  /** 仅 Cloudflare Access 登录模式展示 SSH CA；其他模式没有 Access JWT，入口直接隐藏。 */
+  private cfSshCaEnabled = false;
 
-  private setAuthMode(mode: 'password' | 'key' | 'none'): void {
+  private applyCfSshCaAvailability(): void {
+    document.getElementById('auth-tab-cf-ca')?.classList.toggle('hidden', !this.cfSshCaEnabled);
+    if (!this.cfSshCaEnabled && this.authMode === 'cf_ca') {
+      this.setAuthMode('password');
+    }
+  }
+
+  private setAuthMode(mode: 'password' | 'key' | 'none' | 'cf_ca'): void {
+    if (mode === 'cf_ca' && !this.cfSshCaEnabled) return;
+    this.connectionGeneration++;
+    this.resetKeyPicker?.();
     this.authMode = mode;
-    for (const value of ['password', 'key', 'none'] as const) {
-      const tab = document.getElementById(`auth-tab-${value}`)!;
+    for (const value of ['password', 'key', 'none', 'cf_ca'] as const) {
+      const tabId = value === 'cf_ca' ? 'auth-tab-cf-ca' : `auth-tab-${value}`;
+      const tab = document.getElementById(tabId)!;
       tab.classList.toggle('auth-tab-active', mode === value);
       tab.setAttribute('aria-pressed', String(mode === value));
-      document.getElementById(`auth-${value}-section`)!.style.display = mode === value ? '' : 'none';
+      document.getElementById(`auth-${value === 'cf_ca' ? 'cf-ca' : value}-section`)!.style.display =
+        mode === value ? '' : 'none';
     }
   }
 
@@ -720,11 +703,17 @@ export class ConnectionForm {
       itemEl.className =
         'flex justify-between items-center text-xs p-2 border border-dim bg-surface/50 hover:bg-surface hover:border-[var(--accent)] transition-all cursor-pointer group relative';
 
+      const isCfCa = this.cfSshCaEnabled && (item.authMethod as string) === 'cf_ca';
       const authLabel =
-        item.authMethod === 'none' ? 'NONE' : item.authMethod === 'publickey' ? 'KEY' : 'PWD';
+        item.authMethod === 'none'
+          ? 'NONE'
+          : isCfCa
+            ? 'CF CA'
+            : item.authMethod === 'publickey'
+              ? 'KEY'
+              : 'PWD';
       const labelText = `${item.username}@${item.host}:${item.port}`;
 
-      // pi-lens-ignore: no-inner-html
       itemEl.innerHTML = `
         <div class="flex items-center gap-2 overflow-hidden mr-2 select-none flex-1">
           <span class="material-symbols-outlined text-muted" style="font-size: 14px;">history</span>
@@ -774,9 +763,17 @@ export class ConnectionForm {
       anonRegionSelect.value = item.region || '';
     }
 
-    this.setAuthMode(
-      item.authMethod === 'publickey' ? 'key' : item.authMethod === 'none' ? 'none' : 'password'
-    );
+    if (this.cfSshCaEnabled && (item.authMethod as string) === 'cf_ca') {
+      this.setAuthMode('cf_ca');
+      const teamInput = document.getElementById('cf-ca-team') as HTMLInputElement | null;
+      if (teamInput && (item as any).cfTeamName) {
+        teamInput.value = (item as any).cfTeamName;
+      }
+    } else {
+      this.setAuthMode(
+        item.authMethod === 'publickey' ? 'key' : item.authMethod === 'none' ? 'none' : 'password'
+      );
+    }
 
     if (item.encryptedCred) {
       const cred = await decryptCredentials(item.encryptedCred);
@@ -865,7 +862,9 @@ export class ConnectionForm {
     const privateKey = (document.getElementById('private-key') as HTMLTextAreaElement).value;
     const selectedPassword = this.authMode === 'password' ? password : undefined;
     let selectedPrivateKey = this.authMode === 'key' ? privateKey : undefined;
-    const authMethod = this.authMode === 'key' ? 'publickey' : this.authMode;
+    const authMethod = this.authMode === 'password' ? 'password' : this.authMode === 'none' ? 'none' : 'publickey';
+    let certificate: string | undefined;
+
     let remember = (document.getElementById('remember-me') as HTMLInputElement).checked;
     // 匿名路径区域选择（仅作为 manual override；系统不会对此路径自动推断）
     const anonRegionSelect = document.getElementById('anon-region') as HTMLSelectElement | null;
@@ -910,7 +909,55 @@ export class ConnectionForm {
       return;
     }
 
-    if (selectedPrivateKey) {
+    let cfTeamName: string | undefined;
+    if (this.authMode === 'cf_ca') {
+      if (!this.cfSshCaEnabled) {
+        this.setAuthMode('password');
+        return;
+      }
+      remember = false;
+      const teamInput = document.getElementById('cf-ca-team') as HTMLInputElement | null;
+      cfTeamName = teamInput?.value.trim() || '';
+      if (!cfTeamName) {
+        notify(t('auth.cfTeamRequired'), {
+          title: t('auth.incompleteCredentials'),
+          variant: 'warning',
+        });
+        teamInput?.focus();
+        return;
+      }
+      const statusTextEl = document.getElementById('status-text');
+      if (statusTextEl) {
+        statusTextEl.innerHTML = `<span class="w-2 h-2 bg-primary-container animate-pulse inline-block"></span> ${t('auth.cfMinting')}`;
+      }
+      const generation = this.connectionGeneration;
+      const isCurrent = () => generation === this.connectionGeneration && this.authMode === 'cf_ca' &&
+        this.cfSshCaEnabled && !document.getElementById('auth-section')!.classList.contains('hidden') &&
+        (document.getElementById('host') as HTMLInputElement).value === hostInput &&
+        (document.getElementById('username') as HTMLInputElement).value === username &&
+        parsePort(portInput.value) === port && teamInput?.value.trim() === cfTeamName;
+      connectButton.disabled = true;
+      try {
+        const creds = await requestCloudflareSshCertificate(cfTeamName);
+        if (!isCurrent()) return;
+        selectedPrivateKey = creds.privateKey;
+        certificate = creds.certificate;
+      } catch (err: any) {
+        if (!isCurrent()) return;
+        notify(err.message || t('server.connectFailed'), {
+          title: t('server.connectFailed'),
+          variant: 'danger',
+        });
+        return;
+      } finally {
+        connectButton.disabled = false;
+        if (statusTextEl && !document.getElementById('auth-section')!.classList.contains('hidden')) {
+          statusTextEl.innerHTML = `<span class="w-2 h-2 bg-surface-dot inline-block"></span> ${t('auth.statusOffline')}`;
+        }
+      }
+    }
+
+    if (this.authMode === 'key' && selectedPrivateKey) {
       connectButton.disabled = true;
       try {
         const prepared = await preparePrivateKey(selectedPrivateKey, false);
@@ -953,16 +1000,23 @@ export class ConnectionForm {
     }
 
     const id = `${username}@${host}:${port}`;
-    const newRecord = {
+    const newRecord: Record<string, unknown> = {
       id,
       host,
       port,
       username,
-      authMethod,
+      authMethod: this.authMode === 'cf_ca' ? 'cf_ca' : authMethod,
       timestamp: Date.now(),
-      ...(regionValue ? { region: regionValue } : {}), // 区域偏好持久化到 recent
-      ...(encryptedCred ? { encryptedCred } : {}),
     };
+    if (this.authMode === 'cf_ca' && cfTeamName) {
+      newRecord.cfTeamName = cfTeamName;
+    }
+    if (regionValue) {
+      newRecord.region = regionValue;
+    }
+    if (encryptedCred) {
+      newRecord.encryptedCred = encryptedCred;
+    }
 
     // 去重：如果已有相同 id 记录，先删除
     recent = recent.filter((r) => r.id !== id);
@@ -977,44 +1031,30 @@ export class ConnectionForm {
     // 重新渲染历史列表
     this.renderRecentConnections();
 
-    // 通过 TabManager 创建新标签并切换到终端视图
-    const tm = this.options.getTabManager();
-    const displayLabel = `${username}@${host}`;
-
-    // 切换到终端视图
-    document.getElementById('auth-section')!.classList.add('hidden');
-    document.getElementById('terminal-section')!.classList.remove('hidden');
-    document.getElementById('terminal-section')!.classList.add('flex');
-
-    const tab = tm.createTab(displayLabel, { host, port, username });
-    const terminal = tab.terminal;
-
-    terminal.mount();
+    // The active connection owns the submitted credentials after the form is hidden.
+    (document.getElementById('password') as HTMLInputElement).value = '';
+    (document.getElementById('private-key') as HTMLTextAreaElement).value = '';
+    const tab = this.options.openTerminal(`${username}@${host}`, { host, port, username });
 
     try {
       // 加载已知主机指纹（TOFU 验证）
-      const expectedFingerprint = await loadKnownFingerprint(host, port);
+      const knownHost = await loadKnownHost(host, port);
+      if (!tab.containerEl.isConnected) return;
 
-      await terminal.connect({
+      await tab.terminal.connect({
         host,
         port,
         username,
         password: selectedPassword,
         authMethod,
         privateKey: selectedPrivateKey,
-        expectedFingerprint: expectedFingerprint || undefined,
+        certificate,
+        expectedFingerprint: knownHost?.fingerprint,
+        expectedHostKeyType: knownHost?.keyType,
         locationHint: regionValue || undefined,
       });
-
-      // 连接成功后清空敏感凭据字段，避免返回匿名连接页时密码/私钥残留（安全）
-      (document.getElementById('password') as HTMLInputElement).value = '';
-      (document.getElementById('private-key') as HTMLTextAreaElement).value = '';
     } catch {
-      // 连接失败时关闭该标签
-      tm.closeTab(tab.id);
-      // pi-lens-ignore: no-inner-html
-      document.getElementById('status-text')!.innerHTML =
-        `<span class="w-2 h-2 bg-surface-dot inline-block"></span> ${t('auth.statusOffline')}`;
+      this.options.closeTerminal(tab.id);
     }
   }
 }

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MAX_SFTP_PACKET_BYTES, MAX_SFTP_RECEIVE_BYTES, SFTPClient } from '../../src/ssh/sftp';
-import { SSH_FXP_ATTRS, SSH_FXP_DATA, SSH_FXP_HANDLE, SSH_FXP_NAME,
-  SSH_FXP_STATUS, SSH_FXP_VERSION } from '../../src/ssh/sftp-types';
+import { SSH_FILEXFER_ATTR_PERMISSIONS, SSH_FXP_ATTRS, SSH_FXP_DATA, SSH_FXP_HANDLE,
+  SSH_FXP_NAME, SSH_FXP_OPEN, SSH_FXP_STATUS, SSH_FXP_VERSION } from '../../src/ssh/sftp-types';
 import { concat, encodeString, encodeUint32, writeUint32 } from '../../src/ssh/utils';
 
 function body(type: number, id: number, ...parts: Uint8Array[]) {
@@ -75,6 +75,25 @@ describe('SFTP v3 bounded decoding', () => {
     expect(() => client.processReceivedPackets()).toThrow('does not match');
     expect(await pending).toBeInstanceOf(Error);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([undefined, 0o600, 0])('encodes OPEN permissions %s at creation without changing default requests', async permissions => {
+    const client = new SFTPClient();
+    const send = vi.fn();
+    client.setSendCallback(send);
+    const path = '/tmp/private-file';
+    const flags = 2 | 8 | 32;
+    const pending = client.openFile(path, flags, permissions);
+    const attrs = permissions === undefined
+      ? encodeUint32(0)
+      : concat(encodeUint32(SSH_FILEXFER_ATTR_PERMISSIONS), encodeUint32(permissions));
+    expect(send).toHaveBeenCalledWith(frame(body(SSH_FXP_OPEN, 1,
+      encodeString(path), encodeUint32(flags), attrs)));
+    client.feed(frame(body(SSH_FXP_HANDLE, 1, encodeString('handle'))));
+    client.processReceivedPackets();
+    expect(client.parseHandleResponse(await pending)).toEqual(new TextEncoder().encode('handle'));
+    expect(vi.getTimerCount()).toBe(0);
+    client.dispose();
   });
 
   it('a synchronous send failure leaves no request timer behind', async () => {
@@ -155,5 +174,17 @@ describe('SFTP v3 bounded decoding', () => {
       expect(await version).toBeInstanceOf(Error);
     }
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('无损编码 32 位以上 uint64 写入偏移，不发生 4 GiB 截断回绕', () => {
+    const packets: Uint8Array[] = [];
+    const client = new SFTPClient();
+    client.setSendCallback((pkt) => packets.push(pkt));
+    void client.writeFile(Uint8Array.of(1), 5 * 1024 ** 3 + 123, Uint8Array.of(0x41));
+    expect(packets).toHaveLength(1);
+    // Packet format: uint32 len | uint8 SSH_FXP_WRITE | uint32 id | string handle(4+1) | uint64 offset
+    const offsetView = new DataView(packets[0].buffer, packets[0].byteOffset + 14, 8);
+    const decodedOffset = Number(offsetView.getBigUint64(0, false));
+    expect(decodedOffset).toBe(5 * 1024 ** 3 + 123);
   });
 });

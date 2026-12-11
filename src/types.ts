@@ -41,20 +41,36 @@ export interface AuthResult {
   partialSuccess?: boolean;
 }
 
-export interface SSHConnectionConfig {
+interface SSHHostKeyPin {
+  expectedFingerprint?: string;
+  /** Verified wire key type, used only to order the KEXINIT algorithms. */
+  expectedHostKeyType?: string;
+  /** Explicit one-shot verification of an existing legacy pin via RSA-SHA2. */
+  verifyLegacyRsa?: boolean;
+}
+
+export interface SSHConnectionConfig extends SSHHostKeyPin {
   host: string;
   port: number;
   username: string;
   password: string;
   authMethod?: 'password' | 'publickey' | 'none';
   privateKey?: string;
+  /** 可选 OpenSSH 用户证书（单行文本或 Base64） */
+  certificate?: string;
   cols?: number;
   rows?: number;
-  expectedFingerprint?: string;
   /** Path-scoped known-host identity; defaults to host for direct connections. */
   knownHostIdentity?: string;
   userId?: string;
   githubId?: string;
+  /** Worker-only scope for saved SSH sessions opened through a bound administrator login. */
+  adminSessionDigest?: string;
+  /**
+   * UserDBDO 路由键。GitHub / 管理员与 githubId 相同；
+   * Access 用户是邮箱路由键，不能用哨兵 githubId `-2`。
+   */
+  userDbRouteKey?: string;
   /** 已保存服务器的记录 ID（token 路径下由 handleConnectServer 填充，供 OS 检测持久化） */
   serverId?: number;
   /** 已检测并持久化的操作系统标识（已设置则连接时跳过重复检测） */
@@ -104,7 +120,7 @@ export interface SSHSessionPolicy {
   sessionExpiresAt: number;
 }
 
-export interface SSHJumpHostConfig {
+export interface SSHJumpHostConfig extends SSHHostKeyPin {
   serverId: number;
   name: string;
   host: string;
@@ -113,7 +129,8 @@ export interface SSHJumpHostConfig {
   password: string;
   authMethod: 'password' | 'publickey' | 'none';
   privateKey: string;
-  expectedFingerprint?: string;
+  /** 可选 OpenSSH 用户证书 */
+  certificate?: string;
   knownHostIdentity: string;
 }
 
@@ -165,10 +182,13 @@ export function normalizeTerminalSize(cols: unknown, rows: unknown): TerminalSiz
 
 export interface Env {
   SSH_SESSION: DurableObjectNamespace;
+  /** Isolated, bounded personal MCP execution pools. Optional during staged deployment. */
+  MCP_EXECUTION?: DurableObjectNamespace;
   USER_DB: DurableObjectNamespace;
   SSH_SHARE: DurableObjectNamespace;
-  MAX_CONNECTIONS?: string;
   IDLE_TIMEOUT?: string;
+  /** Optional 32-byte lowercase hex secret; enables the opt-in WebRTC RDP A/B prototype. */
+  RDP_AUTHORITY?: DurableObjectNamespace;
   TURNSTILE_SECRET?: string;
   TURNSTILE_SITEKEY?: string;
   // GitHub OAuth（可选，未配置则登录功能自动禁用）
@@ -176,23 +196,22 @@ export interface Env {
   GITHUB_CLIENT_SECRET?: string;
   // GitHub 登录白名单（可选，逗号分隔的数字 GitHub user ID；未配置则不限制）
   GITHUB_ALLOWED_USER_IDS?: string;
-  // 是否强制 GitHub 登录后才能使用 SSH（可选，默认 false）
-  REQUIRE_GITHUB_AUTH?: string;
+  // 普通 SSH 连接是否必须先登录（生产默认 false，测试默认 true）
+  REQUIRE_AUTH?: string;
   BASE_URL?: string;
-  // 主机密钥验证严格模式（默认 true，设为 false 可跳过签名验证失败）
-  STRICT_HOST_KEY_VERIFY?: string;
   // 调试模式（设为 true 启用调试日志输出到前端）
   DEBUG_MODE?: string;
-  // 一次性 SSH 分享（默认关闭；true 时登录用户可创建分享链接）
-  ENABLE_SSH_SHARING?: string;
   // 单管理员密码认证（可选）。
   // 格式：pbkdf2$sha256$<iterations>$<salt-b64url>$<verifier-b64url>，由 `pnpm run hash-password` 生成。
   // 非空且格式合法即启用密码模式：GitHub OAuth 路由禁用，全实例仅本地管理员一个账号。
   // 置空/删除即刻退回 GitHub 模式；verifier = SHA-256(PBKDF2(password, salt, iterations))。
   // 浏览器端执行 PBKDF2 预拉伸（server relief），Worker 侧仅做一次 SHA-256 比对（Free 套餐 CPU 安全）。
   ADMIN_PASSWORD_HASH?: string;
-  // Cloudflare Zero Trust Access 认证模式支持（可选；未配置时若检测到 Cf-Access 标头亦可自动感知）
+  // 强制 Cloudflare Access 模式（可选；运行时 ctx.access 自动感知，绝不信任原始身份标头）
   CF_ACCESS?: string;
+  MOBILE_AUTH?: DurableObjectNamespace;
+  /** Optional off switch; pairing with existing GitHub/password accounts is on by default. */
+  MOBILE_API_ENABLED?: string;
 }
 
 /** /api/config 下发的密码认证公开参数（盐与迭代数非机密，供浏览器预拉伸） */
@@ -202,6 +221,8 @@ export interface PasswordAuthParams {
   salt: string; // base64url
 }
 
+export type LoginMethod = 'password' | 'github' | 'cf_access';
+
 export interface UserInfo {
   id: number;
   github_id: number;
@@ -210,6 +231,8 @@ export interface UserInfo {
   avatar_url: string | null;
   /** Cloudflare Access 模式下的已验证邮箱 */
   email?: string | null;
+  /** 当前会话实际使用的登录方式（用于门控仅限密码会话可用的管理员入口） */
+  login_method?: LoginMethod;
 }
 
 export interface ServerConfig {
@@ -220,6 +243,10 @@ export interface ServerConfig {
   port: number;
   username: string;
   auth_method: 'password' | 'publickey' | 'none';
+  /** 引用的凭据库条目 ID；NULL 表示使用服务器独立凭据 */
+  credential_id?: number | null;
+  /** 引用的凭据库条目名称（列表查询 JOIN 返回） */
+  credential_name?: string | null;
   /** 用户手动指定的区域偏好；空表示 Auto（依赖系统推断的 inferred_hint） */
   region?: string | null;
   /** 系统在保存/更新服务器时通过第三方 IPinfo 自动推断并持久化的 hint */
@@ -238,6 +265,8 @@ export interface ServerConfig {
   cf_access_client_id?: string | null;
   /** 是否已保存 Cloudflare Zero Trust Access Service Token Secret */
   has_cf_access_client_secret?: boolean;
+  /** Cloudflare Zero Trust SSH CA 团队标识（非空表示使用原生 SSH CA 短期证书认证） */
+  cf_ssh_ca_team?: string | null;
   /** 最近连接成功的 Unix 毫秒时间戳 */
   last_connected_at?: number | null;
   created_at: string;

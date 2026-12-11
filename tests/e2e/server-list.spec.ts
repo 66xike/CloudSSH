@@ -12,7 +12,8 @@ const servers = Array.from({ length: 30 }, (_, index) => ({
   region: null,
   inferred_hint: 'apac',
   os: index === 0 ? 'ubuntu' : null,
-  tags: index === 2 ? [] : index % 2 === 0 ? ['production', 'apac'] : ['staging'],
+  tags: index === 0 ? ['production', 'apac', 'Canary "Blue"'] :
+    index === 2 ? [] : index % 2 === 0 ? ['production', 'apac'] : ['staging'],
   created_at: '',
   updated_at: '',
 }));
@@ -32,6 +33,56 @@ test.beforeEach(async ({ page }) => {
   await page.route('**/api/servers', (route) =>
     route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(servers) })
   );
+});
+
+test('list retries distinguish missing and stale data; authorization failure clears both card types', async ({ page }) => {
+  let sshStatus = 503, windowsStatus = 503, sshGets = 0;
+  const windows = { id: '12345678-1234-1234-1234-123456789abc', revision: 1, name: 'Windows desk', host: '8.8.8.8',
+    route: 'direct', tags: [], hasLogin: true, hasAccessToken: false, fingerprint: null };
+  await page.route('**/api/config', r => r.request().method() === 'GET' ? r.fulfill({ json: {
+    authMode: 'github', githubAuthEnabled: true, githubAuthRequired: true, turnstileEnabled: false, rdpEnabled: true,
+  } }) : r.fallback());
+  await page.route('**/api/servers', r => {
+    if (r.request().method() !== 'GET') return r.fallback();
+    sshGets++;
+    return r.fulfill({ status: sshStatus, json: sshStatus === 200 ? [servers[0]] : {} });
+  });
+  await page.route('**/api/rdp/profiles', r => r.request().method() === 'GET'
+    ? r.fulfill({ status: windowsStatus, json: { profiles: [windows] } }) : r.fallback());
+  await page.route('**/api/servers/1', r => r.request().method() === 'PUT' ? r.fulfill({ json: servers[0] }) : r.fallback());
+  await page.goto('/?lang=en-US');
+  const note = page.locator('#server-list-notice'), retry = page.locator('#server-list-retry');
+  await expect(note).toContainText('Could not load the SSH list');
+  await expect(note).toContainText('Could not load the Windows list');
+  await expect(page.locator('#empty-state')).toBeHidden();
+  sshStatus = 200;
+  await retry.click();
+  await expect(page.locator('#card-1')).toBeVisible();
+  await expect(note).not.toContainText('SSH');
+  windowsStatus = 200;
+  const validSshGets = sshGets;
+  await retry.click();
+  await expect(note).toBeHidden();
+  expect(sshGets).toBe(validSshGets);
+  const desktop = page.locator('#rdp-card-' + windows.id);
+  await expect(desktop).toBeVisible();
+
+  // Saving an SSH edit refreshes the real combined server list.
+  sshStatus = windowsStatus = 503;
+  await page.locator('#edit-1').click();
+  await page.locator('#server-name').fill('Edited before refresh failure');
+  await page.locator('#server-submit-btn').click();
+  await expect(note).toContainText('Could not refresh SSH. Showing the last list.');
+  await expect(note).toContainText('Could not refresh Windows. Showing the last list.');
+  await expect(page.locator('#card-1')).toBeVisible();
+  await expect(desktop).toBeVisible();
+  sshStatus = 401;
+  windowsStatus = 200;
+  await retry.click();
+  await expect(note).toContainText('Access could not be verified');
+  await expect(desktop).toHaveCount(0);
+  await expect(page.locator('#card-1')).toHaveCount(0);
+  await expect(page.locator('#empty-state')).toBeHidden();
 });
 
 test('none 与空密码可保存，编辑留空保留旧密码，显式勾选才能清空', async ({ page }) => {
@@ -114,6 +165,8 @@ test('none 与空密码可保存，编辑留空保留旧密码，显式勾选才
   await page.locator('#edit-1').click();
   await expect(page.locator('#server-name')).toBeFocused();
   await expect(page.locator('#server-password')).toHaveValue('');
+  await expect(page.locator('#server-submit-btn')).toBeDisabled();
+  await page.locator('#server-name').fill('Rename without changing the password');
   await page.locator('#server-submit-btn').click();
   await expect.poll(() => updated.length).toBe(4);
   expect(updated[3].auth_method).toBe('password');
@@ -168,6 +221,32 @@ test('paginates after filtering and resets to the first page', async ({ page }) 
   await page.locator('#server-search').fill('Server 01');
   await expect(page.locator('.server-card')).toHaveCount(1);
   await expect(page.locator('.server-card')).toContainText('#production');
+
+  await page.locator('#server-search').clear();
+  await page.locator('#server-tag-filter').selectOption('Canary "Blue"');
+  await expect(page.locator('.server-card')).toHaveCount(1);
+  await expect(page.locator('.server-card')).toContainText('Canary "Blue"');
+});
+
+test('关闭或切换服务器后清除上一次创建的分享链接', async ({ page }) => {
+  await page.route('**/api/config', (route) => route.fulfill({ json: {
+    authMode: 'github', githubAuthEnabled: true, githubAuthRequired: true,
+    turnstileEnabled: false, sshSharingEnabled: true,
+  } }));
+  const url = 'https://example.test/#fixture';
+  await page.route('**/api/servers/*/shares', (route) => route.fulfill({
+    json: route.request().method() === 'POST' ? { url } : [],
+  }));
+
+  await page.goto('/?lang=en-US');
+  await page.locator('#share-1').click();
+  await page.locator('#share-create-btn').click();
+  await expect(page.locator('#share-created-url')).toHaveValue(url);
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#share-created-url')).toHaveCount(0);
+  await page.locator('#share-2').click();
+  await expect(page.locator('#share-manager-server')).toHaveText('Server 02');
+  await expect(page.locator('#share-created-link')).toBeHidden();
 });
 
 test('有无标签的同排服务器卡片将操作按钮对齐到底部', async ({ page }) => {
@@ -178,15 +257,22 @@ test('有无标签的同排服务器卡片将操作按钮对齐到底部', async
 
   const positions = await page
     .locator('.server-card:nth-child(-n+3) .server-card-actions')
-    .evaluateAll((elements) =>
-      elements.map((element) => {
+    .evaluateAll(async (elements) => {
+      // Visibility does not imply that staggered transform animations have settled.
+      await document.fonts.ready;
+      await Promise.all(elements.flatMap((element) =>
+        element.closest('.server-card')!.getAnimations().map((animation) =>
+          animation.finished.catch(() => {})
+        )
+      ));
+      return elements.map((element) => {
         const rect = element.getBoundingClientRect();
         return {
           top: Math.round(rect.top),
           bottom: Math.round(rect.bottom),
         };
-      })
-    );
+      });
+    });
 
   expect(new Set(positions.map(({ top }) => top)).size).toBe(1);
   expect(new Set(positions.map(({ bottom }) => bottom)).size).toBe(1);
@@ -368,8 +454,16 @@ test('CF 隧道模式：表单隐藏端口字段、卡片仅展示域名、保�
   expect(submittedBodies[0]?.transport_type).toBe('cf_tunnel');
   expect(submittedBodies[0]?.cf_tunnel_host).toBe('ssh.homelab.example.com');
 
-  // 编辑既有隧道服务器：端口字段同样隐藏
+  // 编辑既有隧道服务器：折叠凭据面板不算修改，填入凭据再清空恢复初始状态。
   await page.locator('#edit-101').click();
   await expect(page.locator('#server-modal')).toBeVisible();
   await expect(page.locator('#server-port-field')).toBeHidden();
+  const update = page.locator('#server-submit-btn');
+  await expect(update).toBeDisabled();
+  await page.locator('#server-cf-access-toggle').click();
+  await expect(update).toBeDisabled();
+  await page.locator('#server-cf-client-secret').fill('replacement');
+  await expect(update).toBeEnabled();
+  await page.locator('#server-cf-client-secret').fill('');
+  await expect(update).toBeDisabled();
 });

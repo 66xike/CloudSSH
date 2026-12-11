@@ -32,6 +32,12 @@ import {
 import { encodeString, readUint32, writeUint32 } from './utils';
 import { SFTPReader } from './sftp-reader';
 
+function writeFileOffset(buffer: Uint8Array, position: number, offset: number): void {
+  if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid SFTP file offset');
+  writeUint32(buffer, position, Math.floor(offset / 0x100000000));
+  writeUint32(buffer, position + 4, offset);
+}
+
 const SFTP_VERSION = 3;
 const REQUEST_TIMEOUT_MS = 60000; // 60 seconds for SFTP operations
 // Allows existing 128KiB reads and large NAME batches, while bounding partial packets.
@@ -62,7 +68,9 @@ export class SFTPClient {
   private pendingRequests: Map<number, SFTPPendingRequest> = new Map();
   private recvBuffer: Uint8Array = new Uint8Array(0);
   private recvOffset: number = 0;
+  private recvEnd: number = 0;
   private version: number = 0;
+  private atomicRenameSupported = false;
   private sendData: ((data: Uint8Array) => void) | null = null;
   private debugFn: ((message: string) => void) | null = null;
   private debugEnabled: boolean = false;
@@ -91,6 +99,7 @@ export class SFTPClient {
     this.pendingRequests.clear();
     this.recvBuffer = new Uint8Array(0);
     this.recvOffset = 0;
+    this.recvEnd = 0;
   }
 
   // Build SFTP init packet
@@ -105,24 +114,32 @@ export class SFTPClient {
   // Feed incoming channel data into the SFTP receive buffer
   feed(data: Uint8Array): void {
     if (this.disposedError) throw this.disposedError;
-    const pending = this.recvBuffer.length - this.recvOffset;
+    if (!data.length) return;
+    const pending = this.recvEnd - this.recvOffset;
     if (data.length > MAX_SFTP_RECEIVE_BYTES - pending) {
       const error = new Error('SFTP receive buffer limit exceeded');
       this.dispose(error);
       throw error;
     }
-    if (this.recvOffset >= this.recvBuffer.length) {
+    if (!pending) {
       this.recvBuffer = data;
       this.recvOffset = 0;
+      this.recvEnd = data.length;
       return;
     }
 
-    const remaining = this.recvBuffer.length - this.recvOffset;
-    const merged = new Uint8Array(remaining + data.length);
-    merged.set(this.recvBuffer.subarray(this.recvOffset));
-    merged.set(data, remaining);
-    this.recvBuffer = merged;
-    this.recvOffset = 0;
+    // Only append into unused capacity. Dispatched responses can still hold
+    // views into earlier bytes, so compact by allocating a separate buffer.
+    if (this.recvEnd + data.length > this.recvBuffer.length) {
+      const capacity = Math.min(MAX_SFTP_RECEIVE_BYTES, Math.max(pending + data.length, this.recvBuffer.length * 2));
+      const grown = new Uint8Array(capacity);
+      grown.set(this.recvBuffer.subarray(this.recvOffset, this.recvEnd));
+      this.recvBuffer = grown;
+      this.recvOffset = 0;
+      this.recvEnd = pending;
+    }
+    this.recvBuffer.set(data, this.recvEnd);
+    this.recvEnd += data.length;
   }
 
   // Try to extract and dispatch complete SFTP packets from the buffer
@@ -138,8 +155,8 @@ export class SFTPClient {
   }
 
   private processBufferedPackets(): void {
-    this.debug(() => `[SFTP] processReceived: bufLen=${this.recvBuffer.length - this.recvOffset}`);
-    while (this.recvBuffer.length - this.recvOffset >= 4) {
+    this.debug(() => `[SFTP] processReceived: bufLen=${this.recvEnd - this.recvOffset}`);
+    while (this.recvEnd - this.recvOffset >= 4) {
       const packetLen = readUint32(this.recvBuffer, this.recvOffset);
       if (packetLen < 5 || packetLen > MAX_SFTP_PACKET_BYTES) {
         throw new Error('Invalid SFTP packet length');
@@ -148,10 +165,10 @@ export class SFTPClient {
 
       this.debug(
         () =>
-          `[SFTP] Found packet: len=${packetLen}, total=${totalLen}, buf=${this.recvBuffer.length - this.recvOffset}`
+          `[SFTP] Found packet: len=${packetLen}, total=${totalLen}, buf=${this.recvEnd - this.recvOffset}`
       );
 
-      if (this.recvBuffer.length - this.recvOffset < totalLen) {
+      if (this.recvEnd - this.recvOffset < totalLen) {
         this.debug('[SFTP] Incomplete, waiting');
         break; // incomplete packet
       }
@@ -163,12 +180,10 @@ export class SFTPClient {
       this.handleSFTPPacket(packetData);
     }
 
-    if (this.recvOffset >= this.recvBuffer.length) {
+    if (this.recvOffset >= this.recvEnd) {
       this.recvBuffer = new Uint8Array(0);
       this.recvOffset = 0;
-    } else if (this.recvOffset > 64 * 1024 && this.recvOffset * 2 > this.recvBuffer.length) {
-      this.recvBuffer = this.recvBuffer.slice(this.recvOffset);
-      this.recvOffset = 0;
+      this.recvEnd = 0;
     }
   }
 
@@ -181,8 +196,9 @@ export class SFTPClient {
       this.version = reader.uint32();
       if (this.version !== SFTP_VERSION) throw new Error('Unsupported SFTP version');
       while (reader.remaining > 0) {
-        reader.stringBytes(); // extension name
-        reader.stringBytes(); // extension data
+        const name = this.textDecoder.decode(reader.stringBytes());
+        const value = this.textDecoder.decode(reader.stringBytes());
+        if (name === 'posix-rename@openssh.com' && value === '1') this.atomicRenameSupported = true;
       }
       this.debug(() => `[SFTP] VERSION: ${this.version}`);
 
@@ -217,7 +233,7 @@ export class SFTPClient {
     const expected = req.type === SSH_FXP_OPEN || req.type === SSH_FXP_OPENDIR
       ? SSH_FXP_HANDLE : req.type === SSH_FXP_READ ? SSH_FXP_DATA
       : req.type === SSH_FXP_READDIR || req.type === SSH_FXP_REALPATH ? SSH_FXP_NAME
-      : req.type === SSH_FXP_STAT ? SSH_FXP_ATTRS : SSH_FXP_STATUS;
+      : req.type === SSH_FXP_STAT || req.type === 7 ? SSH_FXP_ATTRS : SSH_FXP_STATUS;
     if (type !== SSH_FXP_STATUS && type !== expected) {
       throw new Error('SFTP response does not match request');
     }
@@ -232,7 +248,7 @@ export class SFTPClient {
   }
 
   private sendRequest(
-    requestId: number, type: number, payload: Uint8Array, options: SFTPRequestOptions = {}
+    requestId: number, type: number, payload: Uint8Array, options: SFTPRequestOptions = {}, data?: Uint8Array
   ): Promise<Uint8Array> {
     return new Promise((resolve, reject) => {
       if (this.disposedError) { reject(this.disposedError); return; }
@@ -246,12 +262,13 @@ export class SFTPClient {
         return;
       }
 
-      const packetLen = 1 + 4 + payload.length; // type + requestId + payload
+      const packetLen = 1 + 4 + payload.length + (data?.length ?? 0);
       const packet = new Uint8Array(4 + packetLen);
       writeUint32(packet, 0, packetLen);
       packet[4] = type;
       writeUint32(packet, 5, requestId);
       packet.set(payload, 9);
+      if (data) packet.set(data, 9 + payload.length);
 
       const timeout = setTimeout(() => {
         this.pendingRequests.delete(requestId);
@@ -358,31 +375,55 @@ export class SFTPClient {
   }
 
   // SSH_FXP_STAT
-  async stat(path: string): Promise<Uint8Array> {
+  async stat(path: string, options?: SFTPRequestOptions): Promise<Uint8Array> {
     const reqId = this.nextRequestId();
     const pathBytes = encodeString(path);
     const payload = new Uint8Array(pathBytes.length);
     payload.set(pathBytes);
-    return this.sendRequest(reqId, SSH_FXP_STAT, payload);
+    return this.sendRequest(reqId, SSH_FXP_STAT, payload, options);
+  }
+
+  async lstat(path: string, options?: SFTPRequestOptions): Promise<Uint8Array> {
+    return this.sendRequest(this.nextRequestId(), 7, encodeString(path), options);
+  }
+
+  async setPermissions(path: string, permissions: number): Promise<Uint8Array> {
+    const pathBytes = encodeString(path);
+    const payload = new Uint8Array(pathBytes.length + 8);
+    payload.set(pathBytes);
+    writeUint32(payload, pathBytes.length, SSH_FILEXFER_ATTR_PERMISSIONS);
+    writeUint32(payload, pathBytes.length + 4, permissions);
+    return this.sendRequest(this.nextRequestId(), 9, payload);
   }
 
   // SSH_FXP_OPEN
-  async openFile(path: string, flags: number): Promise<Uint8Array> {
+  async openFile(
+    path: string,
+    flags: number,
+    permissions?: number,
+    options?: SFTPRequestOptions
+  ): Promise<Uint8Array> {
     const reqId = this.nextRequestId();
     const pathBytes = encodeString(path);
-    // pflags(4) + attrs(4 for flags=0)
-    const payload = new Uint8Array(pathBytes.length + 4 + 4);
+    // pflags(4) + attribute flags(4) + optional creation permissions(4).
+    const payload = new Uint8Array(pathBytes.length + 8 + (permissions === undefined ? 0 : 4));
     let offset = 0;
     payload.set(pathBytes, offset);
     offset += pathBytes.length;
     writeUint32(payload, offset, flags);
     offset += 4;
-    writeUint32(payload, offset, 0); // no attributes
-    return this.sendRequest(reqId, SSH_FXP_OPEN, payload);
+    writeUint32(payload, offset, permissions === undefined ? 0 : SSH_FILEXFER_ATTR_PERMISSIONS);
+    if (permissions !== undefined) writeUint32(payload, offset + 4, permissions);
+    return this.sendRequest(reqId, SSH_FXP_OPEN, payload, options);
   }
 
   // SSH_FXP_READ
-  async readFile(handle: Uint8Array, offset: number, length: number): Promise<Uint8Array> {
+  async readFile(
+    handle: Uint8Array,
+    offset: number,
+    length: number,
+    options?: SFTPRequestOptions
+  ): Promise<Uint8Array> {
     const reqId = this.nextRequestId();
     const payload = new Uint8Array(4 + handle.length + 8 + 4);
     let pos = 0;
@@ -390,32 +431,25 @@ export class SFTPClient {
     pos += 4;
     payload.set(handle, pos);
     pos += handle.length;
-    // offset as uint64 (high=0, low=offset)
-    writeUint32(payload, pos, 0);
-    pos += 4;
-    writeUint32(payload, pos, offset);
-    pos += 4;
+    writeFileOffset(payload, pos, offset);
+    pos += 8;
     writeUint32(payload, pos, length);
-    return this.sendRequest(reqId, SSH_FXP_READ, payload);
+    return this.sendRequest(reqId, SSH_FXP_READ, payload, options);
   }
 
   // SSH_FXP_WRITE
   async writeFile(handle: Uint8Array, offset: number, data: Uint8Array): Promise<Uint8Array> {
     const reqId = this.nextRequestId();
-    const payload = new Uint8Array(4 + handle.length + 8 + 4 + data.length);
+    const payload = new Uint8Array(4 + handle.length + 8 + 4);
     let pos = 0;
     writeUint32(payload, pos, handle.length);
     pos += 4;
     payload.set(handle, pos);
     pos += handle.length;
-    writeUint32(payload, pos, 0);
-    pos += 4;
-    writeUint32(payload, pos, offset);
-    pos += 4;
+    writeFileOffset(payload, pos, offset);
+    pos += 8;
     writeUint32(payload, pos, data.length);
-    pos += 4;
-    payload.set(data, pos);
-    return this.sendRequest(reqId, SSH_FXP_WRITE, payload);
+    return this.sendRequest(reqId, SSH_FXP_WRITE, payload, undefined, data);
   }
 
   // SSH_FXP_REMOVE
@@ -459,6 +493,17 @@ export class SFTPClient {
     payload.set(oldBytes);
     payload.set(newBytes, oldBytes.length);
     return this.sendRequest(reqId, SSH_FXP_RENAME, payload);
+  }
+
+  supportsAtomicRename(): boolean { return this.atomicRenameSupported; }
+
+  async atomicRename(oldPath: string, newPath: string): Promise<Uint8Array> {
+    if (!this.atomicRenameSupported) throw new Error('atomic_replace_unsupported');
+    const fields = [encodeString('posix-rename@openssh.com'), encodeString(oldPath), encodeString(newPath)];
+    const payload = new Uint8Array(fields.reduce((size, field) => size + field.length, 0));
+    let offset = 0;
+    for (const field of fields) { payload.set(field, offset); offset += field.length; }
+    return this.sendRequest(this.nextRequestId(), 200, payload);
   }
 
   // SSH_FXP_REALPATH

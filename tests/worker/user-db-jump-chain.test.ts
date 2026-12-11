@@ -2,28 +2,35 @@ import { describe, expect, it, vi } from 'vitest';
 import type { SSHConnectionConfig } from '../../src/types';
 import { UserDBDO } from '../../src/worker/user-db';
 
+type JumpFixture = {
+  user_id: number;
+  jump_server_id: number | null;
+  cf_ssh_ca_team?: string | null;
+};
+
 class JumpSql {
-  constructor(
-    private readonly rows: Record<number, { user_id: number; jump_server_id: number | null }>
-  ) {}
+  constructor(private readonly rows: Record<number, JumpFixture>) {}
 
   exec(query: string, ...values: unknown[]): { toArray: () => unknown[] } {
+    if (query.includes('FROM sqlite_schema')) return { toArray: () => [{ present: 1 }] };
     if (query.includes('PRAGMA table_info(servers)')) {
       return {
         toArray: () =>
           ['region', 'inferred_hint', 'tags', 'os', 'jump_server_id'].map((name) => ({ name })),
       };
     }
-    if (query === 'SELECT user_id, jump_server_id FROM servers WHERE id = ?') {
+    if (query === 'SELECT user_id, jump_server_id, cf_ssh_ca_team FROM servers WHERE id = ?') {
       const row = this.rows[Number(values[0])];
-      return { toArray: () => (row ? [row] : []) };
+      return {
+        toArray: () => (row ? [{ ...row, cf_ssh_ca_team: row.cf_ssh_ca_team ?? null }] : []),
+      };
     }
     return { toArray: () => [] };
   }
 }
 
 function validate(
-  rows: Record<number, { user_id: number; jump_server_id: number | null }>,
+  rows: Record<number, JumpFixture>,
   targetId: number | null,
   jumpId: number | null
 ): string | null {
@@ -86,6 +93,22 @@ describe('UserDB jump chain validation', () => {
     ).toContain('最多允许 3 级');
     expect(validate({ 1: { user_id: 8, jump_server_id: null } }, 9, 1)).toContain('其他用户');
   });
+
+  it('拒绝把 Cloudflare SSH CA 服务器放进跳板链的任一跳', () => {
+    expect(
+      validate({ 1: { user_id: 7, jump_server_id: null, cf_ssh_ca_team: 'team' } }, 9, 1)
+    ).toContain('不支持作为跳板机');
+    expect(
+      validate(
+        {
+          1: { user_id: 7, jump_server_id: 2, cf_ssh_ca_team: null },
+          2: { user_id: 7, jump_server_id: null, cf_ssh_ca_team: 'team' },
+        },
+        9,
+        1
+      )
+    ).toContain('不支持作为跳板机');
+  });
 });
 
 describe('UserDB jump connection resolution', () => {
@@ -143,20 +166,26 @@ describe('UserDB jump connection resolution', () => {
         },
       ],
     ]);
+    let connectionTouches = 0;
     const sql = {
       exec(query: string, ...values: unknown[]) {
+        if (query.includes('FROM sqlite_schema')) return { toArray: () => [{ present: 1 }] };
         if (query.includes('PRAGMA table_info(servers)')) {
           return {
             toArray: () =>
               ['region', 'inferred_hint', 'tags', 'os', 'jump_server_id'].map((name) => ({ name })),
           };
         }
-        if (query === 'SELECT * FROM servers WHERE id = ?') {
+        if (
+          (query.startsWith('SELECT ') && query.includes('FROM servers WHERE id = ?')) ||
+          (query.includes('FROM servers s') && query.includes('WHERE s.id = ?'))
+        ) {
           const row = servers.get(Number(values[0]));
           return { toArray: () => (row ? [row] : []) };
         }
-        if (query.includes('SELECT fingerprint FROM known_hosts')) {
-          return { toArray: () => [{ fingerprint: `fp:${String(values[1])}` }] };
+        if (query.includes('FROM known_hosts WHERE')) {
+          return { toArray: () => [{ fingerprint: `fp:${String(values[1])}`,
+            key_type: values[1] === 'c.example.com' ? 'ssh-rsa' : 'ssh-ed25519' }] };
         }
         if (query.includes('SELECT github_id FROM users')) {
           return { toArray: () => [{ github_id: 99 }] };
@@ -164,6 +193,7 @@ describe('UserDB jump connection resolution', () => {
         if (query.includes('FROM ssh_shares WHERE id = ?')) {
           return { toArray: () => [{ user_id: 7, server_id: 3, share_ref: 'share-ref', status: 'claimed' }] };
         }
+        if (query.startsWith('UPDATE servers SET last_connected_at')) connectionTouches++;
         return { toArray: () => [] };
       },
     };
@@ -205,6 +235,8 @@ describe('UserDB jump connection resolution', () => {
     expect(config.locationHint).toBe('weur');
     expect(config.jumpHosts.map((hop) => hop.name)).toEqual(['C', 'A']);
     expect(config.jumpHosts[0].knownHostIdentity).toBe('c.example.com');
+    expect(config.jumpHosts[0].expectedHostKeyType).toBe('ssh-rsa');
+    expect(config.expectedHostKeyType).toBe('ssh-ed25519');
     expect(config.jumpHosts[1].knownHostIdentity).toContain('jump:1@c.example.com:22|10.0.0.2');
     expect(config.knownHostIdentity).toContain('1@c.example.com:22>2@10.0.0.2:22|10.0.0.3');
 
@@ -212,6 +244,7 @@ describe('UserDB jump connection resolution', () => {
       method: 'POST', body: JSON.stringify({ user_id: 7, share_id: 'share-id', share_ref: 'share-ref', session_expires_at: Date.now() + 60_000 }),
     }));
     expect(shared.status).toBe(200);
+    expect(connectionTouches).toBe(1);
     await expect(shared.json()).resolves.toMatchObject({
       authMethod: useNone ? 'none' : 'publickey',
       jumpHosts: [expect.objectContaining({ authMethod: useNone ? 'none' : 'password' }), expect.objectContaining({ authMethod: 'password', password: useNone ? '' : 'cred-a' })],

@@ -1,6 +1,9 @@
+import type { LegacyRsaRetry } from '../../src/known-hosts-schema';
 import { AIConfigPanel } from './ai-config';
 import { openAdminHashGeneratorDialog } from './admin-hash-generator';
+import { closeAdminGitHubBinding, consumeAdminGitHubReturn, openAdminGitHubBinding } from './admin-github-binding';
 import { ConnectionForm } from './auth-form';
+import { type AppConfig, type InitialUser, isInitialUser, loadInitialAppState } from './app-bootstrap';
 import { clearLegacyAgentSessionDrafts, clearUserAgentSessionDrafts } from './agent/session-draft';
 import { initI18n, onLocaleChange, t } from './i18n';
 import { MobileTerminalController } from './mobile-terminal';
@@ -14,7 +17,7 @@ import {
 } from './share-session';
 import { SnippetManager } from './snippet-manager';
 import { TabManager } from './tab-manager';
-import type { SSHHostInfo, SSHTerminal } from './terminal';
+import type { ReconnectWebSocketFactory, SSHHostInfo, SSHTerminal } from './terminal';
 import {
   applyBuiltInTheme,
   applyImportedTheme,
@@ -26,13 +29,21 @@ import {
 import { LiquidSegmentedThemeControl } from './theme-segmented';
 import { LiquidSegmentedDrawerControl } from './drawer-segmented';
 import { customThemeModal, customThemeStore } from './custom-theme-manager';
+import { requestCloudflareSshCertificate } from './cf-ssh-ca';
 import { notify } from './ui-feedback';
 import { initVersionNotice } from './version-notice';
+import { McpManager } from './mcp-manager';
+import { MobileDevicesManager } from './mobile-devices';
+import { rdpEntryId, RdpWorkspace } from './rdp-workspace';
+import { serverOwnerKey } from './server-removal';
+import { mountAssistantIcons } from './assistant-icons';
 
 // ==================== 全局状态 ====================
 
 let tabManager: TabManager | null = null;
+let rdpWorkspace: RdpWorkspace | undefined;
 let connectionForm: ConnectionForm | null = null;
+let appConfig: AppConfig | null = null;
 let serverList: ServerList | null = null;
 let isLoggedIn = false;
 let currentGithubId: number | null = null;
@@ -46,6 +57,14 @@ const snippetManager = new SnippetManager({
   getTerminal: () => tabManager?.getActiveTab()?.terminal ?? null,
   isAuthenticated: () => isLoggedIn && !sharedSessionMode,
   onStateChange: () => syncDrawerSegmentedControl(),
+});
+
+const mobileDevicesManager = new MobileDevicesManager();
+const mcpManager = new McpManager(() => {
+  if (!isLoggedIn || sharedSessionMode) return null;
+  const tab = tabManager?.getActiveTab();
+  const session = tab?.terminal.getMcpSession();
+  return tab && session ? { ...session, label: tab.label } : null;
 });
 
 function setUserSpaceMenuOpen(open: boolean): void {
@@ -110,11 +129,16 @@ function getTabManager(): TabManager {
         return;
       }
       try {
-        const ws = await requestSavedServerWebSocket(serverId);
-        const { terminal } = showTerminalWithNewTab(tab.label, tab.hostInfo);
-        terminal.mount();
-        const reconnectFactory = () => requestSavedServerWebSocket(serverId);
-        terminal.connectWithWebSocket(ws, tab.hostInfo, { reconnectFactory });
+        const ws = await requestSavedServerWebSocket(serverId, tab.hostInfo?.cfSshCaTeam);
+        // A new transfer or account/tab teardown may have happened during token acquisition.
+        if (!tab.containerEl.isConnected) { ws.close(1000); return; }
+        getTabManager().runAfterTransferConfirmation(() => {
+          const { terminal } = showTerminalWithNewTab(tab.label, tab.hostInfo);
+          terminal.mount();
+          const reconnectFactory: ReconnectWebSocketFactory = (retry) =>
+            requestSavedServerWebSocket(serverId, tab.hostInfo?.cfSshCaTeam, retry);
+          terminal.connectWithWebSocket(ws, tab.hostInfo, { reconnectFactory });
+        }, undefined, () => ws.close(1000));
       } catch (e) {
         notify(e instanceof Error ? e.message : String(e), { variant: 'danger' });
       }
@@ -146,8 +170,7 @@ function activateTerminalView(): void {
   document.getElementById('auth-section')!.classList.add('hidden');
   document.getElementById('user-space-section')!.classList.add('hidden');
   document.getElementById('user-space-section')!.classList.remove('flex');
-  document.getElementById('server-modal')?.classList.add('hidden');
-  document.getElementById('server-modal')?.classList.remove('flex');
+  serverList?.hideModal();
   document.getElementById('terminal-section')!.classList.remove('hidden');
   document.getElementById('terminal-section')!.classList.add('flex');
   document.body.classList.add('terminal-active');
@@ -160,7 +183,9 @@ function showTerminalSection(): void {
   if (!tabManager || !tabManager.hasAnyTab()) return;
   tabManager.getActiveTab()?.agentPanel?.rejectPendingConfirmation(false);
   activateTerminalView();
-  tabManager.getActiveTab()?.terminal.fit();
+  const terminal = tabManager.getActiveTab()?.terminal;
+  terminal?.setRemoteCopyVisible(true);
+  terminal?.fit();
 }
 
 function bindBackToTerminalButtons(): void {
@@ -172,14 +197,12 @@ function bindBackToTerminalButtons(): void {
   });
   // 支持 Esc 快速返回已有的终端会话
   document.addEventListener('keydown', (event) => {
-    if (event.key !== 'Escape') return;
+    if (event.key !== 'Escape' || event.defaultPrevented) return;
     const terminalHidden =
       document.getElementById('terminal-section')?.classList.contains('hidden') ?? true;
     if (!terminalHidden) return;
     if (!tabManager?.hasAnyTab()) return;
-    const activeModal = document.getElementById('server-modal');
-    // 若服务器编辑弹窗打开，优先关闭弹窗而非返回终端
-    if (activeModal && !activeModal.classList.contains('hidden')) return;
+    if (document.querySelector('dialog[open], [aria-modal="true"]:not(dialog, .hidden, [hidden])')) return;
     event.preventDefault();
     showTerminalSection();
   });
@@ -245,12 +268,20 @@ function initTerminalTab(): void {
   const ws = new WebSocket(wsUrl);
   ws.binaryType = 'arraybuffer';
   const hostInfo = host && port ? { host, port } : undefined;
-  tab.terminal.connectWithWebSocket(ws, hostInfo);
+  // A standalone URL may point at a share or a resume of unknown origin. Never grant
+  // clipboard access for those; the normal in-app resume inherits the original policy.
+  const endpoint = new URL(wsUrl);
+  const allowRemoteCopy = endpoint.pathname === '/api/ssh' &&
+    !['share_ref', 'share_ticket', 'session', 'resume_token'].some(key => endpoint.searchParams.has(key));
+  tab.terminal.connectWithWebSocket(ws, hostInfo, { allowRemoteCopy });
 }
 
 // ==================== 页面切换 ====================
 
 function deactivateTerminalView(): void {
+  const terminal = tabManager?.getActiveTab()?.terminal;
+  terminal?.cancelPendingPaste();
+  terminal?.setRemoteCopyVisible(false);
   closeAllDrawers();
   mobileTerminalController.leaveTerminal();
   document.getElementById('terminal-section')!.classList.add('hidden');
@@ -258,7 +289,22 @@ function deactivateTerminalView(): void {
   document.body.classList.remove('terminal-active');
 }
 
-function showAuthSection(): void {
+function showAuthSection(): boolean {
+  closeAdminGitHubBinding();
+  const bindingButton = document.getElementById('admin-github-binding-btn') as HTMLButtonElement | null;
+  if (bindingButton) {
+    bindingButton.hidden = true;
+    bindingButton.onclick = null;
+  }
+  mcpManager.setIdentity(null);
+  mobileDevicesManager.setIdentity(null);
+  if (!appConfig) return false;
+  if (window.crossOriginIsolated && appConfig.rdpEnabled && location.search !== '?signin') {
+    // A signed-out page needs the ordinary non-isolated document for OAuth/Turnstile.
+    document.getElementById('app')!.hidden = true;
+    location.replace('/?signin');
+    return false;
+  }
   deactivateTerminalView();
   document.getElementById('auth-section')!.classList.remove('hidden');
   document.getElementById('user-space-section')!.classList.add('hidden');
@@ -274,19 +320,25 @@ function showAuthSection(): void {
 
   if (!connectionForm) {
     connectionForm = new ConnectionForm({
-      getTabManager,
+      config: appConfig,
+      openTerminal: (label, hostInfo) => showTerminalWithNewTab(label, hostInfo).tab,
+      closeTerminal: (id) => getTabManager().closeTab(id),
     });
   }
   syncConnectionBackButtons();
+  return true;
 }
 
-function showUserSpace(user: {
-  id: number;
-  github_id: number;
-  username: string;
-  avatar_url: string | null;
-}): void {
+function showUserSpace(user: InitialUser, config: AppConfig): void {
   deactivateTerminalView();
+  const bindingButton = document.getElementById('admin-github-binding-btn') as HTMLButtonElement;
+  const canManageAdminBinding =
+    user.login_method === 'password' &&
+    (config.adminGitHubBindingEnabled === true || config.authMode === 'password');
+  bindingButton.hidden = !canManageAdminBinding;
+  bindingButton.onclick = canManageAdminBinding ? () => void openAdminGitHubBinding(config) : null;
+  mcpManager.setIdentity(serverOwnerKey(user), config.authMode);
+  mobileDevicesManager.setIdentity(config.mobilePairingEnabled === true ? `${serverOwnerKey(user)}:${user.id}` : null);
   const previousGithubId = currentGithubId;
   isLoggedIn = true;
   currentGithubId = user.github_id;
@@ -308,6 +360,17 @@ function showUserSpace(user: {
   document.getElementById('mobile-shortcuts-terminal-btn')?.classList.remove('hidden');
   mobileShortcutsManager.setLoggedIn(true);
 
+  serverList?.disposeRdp();
+  rdpWorkspace?.dispose();
+  rdpWorkspace = config.rdpEnabled ? new RdpWorkspace(
+    () => tabManager?.hasAnyTab() === true, () => { void serverList?.fetchRdpProfiles(); }, false,
+    async () => {
+      const response = await fetch('/api/auth/me', { credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(5000) });
+      if (!response.ok) return false;
+      const fresh: unknown = await response.json();
+      return isInitialUser(fresh) && fresh.id === user.id && serverOwnerKey(fresh) === serverOwnerKey(user);
+    },
+  ) : undefined;
   serverList = new ServerList(
     user,
     // onLogout 回调
@@ -315,6 +378,9 @@ function showUserSpace(user: {
       isLoggedIn = false;
       currentGithubId = null;
       customThemeStore.setLoggedIn(false);
+      serverList?.disposeRdp();
+      rdpWorkspace?.dispose();
+      rdpWorkspace = undefined;
       serverList = null;
       tabManager?.setUser(null);
       // Dispose panels before clearing storage so late frames cannot recreate drafts.
@@ -325,12 +391,18 @@ function showUserSpace(user: {
     // onConnect 回调 — 在当前页面创建新标签
     (wsUrl: string, serverName: string, hostInfo?: SSHHostInfo) => {
       showTerminalFromServer(wsUrl, serverName, hostInfo);
-    }
+    },
+    config, id => { void rdpWorkspace?.open(id); }
   );
 }
 
 /** 显示连接页面（匿名 → auth-form，登录 → 服务器列表） */
 function showConnectionPage(): void {
+  if (tabManager) tabManager.runAfterTransferConfirmation(showConnectionPageConfirmed);
+  else showConnectionPageConfirmed();
+}
+
+function showConnectionPageConfirmed(): void {
   closeAllDrawers();
 
   // 如果还有活跃标签，不需要隐藏终端区域；只需要覆盖显示连接页面
@@ -416,7 +488,9 @@ function showTerminalFromServer(wsUrl: string, serverName: string, hostInfo?: SS
   const ws = new WebSocket(wsUrl);
   ws.binaryType = 'arraybuffer';
   const serverId = hostInfo?.serverId;
-  const reconnectFactory = serverId ? () => requestSavedServerWebSocket(serverId) : undefined;
+  const reconnectFactory: ReconnectWebSocketFactory | undefined = serverId
+    ? (retry) => requestSavedServerWebSocket(serverId, hostInfo?.cfSshCaTeam, retry)
+    : undefined;
   terminal.connectWithWebSocket(ws, hostInfo, { reconnectFactory });
 }
 
@@ -443,8 +517,24 @@ function showSharedTerminal(claim: ClaimedShare): void {
   terminal.connectWithWebSocket(socket, undefined, { resumeOnly: true });
 }
 
-async function requestSavedServerWebSocket(serverId: number): Promise<WebSocket> {
-  const response = await fetch(`/api/servers/${serverId}/connect`, { method: 'POST' });
+async function requestSavedServerWebSocket(
+  serverId: number,
+  cfSshCaTeam?: string | null,
+  legacyRsaRetry?: LegacyRsaRetry
+): Promise<WebSocket> {
+  let ephemeralCredential: string | undefined;
+  if (cfSshCaTeam) {
+    const creds = await requestCloudflareSshCertificate(cfSshCaTeam);
+    ephemeralCredential = `${creds.privateKey}\n${creds.certificate}`;
+  }
+
+  const body = ephemeralCredential || legacyRsaRetry
+    ? JSON.stringify({ ephemeralCredential, legacyRsaRetry }) : undefined;
+  const response = await fetch(`/api/servers/${serverId}/connect`, {
+    method: 'POST',
+    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    body,
+  });
   if (!response.ok) {
     const contentType = response.headers.get('content-type') || '';
     const message = contentType.includes('application/json')
@@ -453,7 +543,8 @@ async function requestSavedServerWebSocket(serverId: number): Promise<WebSocket>
     throw new Error(message || `Connection failed (${response.status})`);
   }
 
-  const { wsUrl } = (await response.json()) as { wsUrl?: unknown };
+  const { wsUrl, verifyLegacyRsa } = (await response.json()) as { wsUrl?: unknown; verifyLegacyRsa?: unknown };
+  if (legacyRsaRetry && verifyLegacyRsa !== true) throw new Error(t('terminal.hostKeyRsaRetryFailed'));
   if (typeof wsUrl !== 'string' || !validateWsUrl(wsUrl)) {
     throw new Error(t('server.invalidWs'));
   }
@@ -471,9 +562,11 @@ document.getElementById('disconnect-btn')?.addEventListener('click', () => {
   const tab = tm.getActiveTab();
   if (!tab) return;
 
-  tab.sftpPanel?.hide();
-  tab.terminal.disconnect();
-  tm.closeActiveTab();
+  tm.runAfterTransferConfirmation(() => {
+    tab.sftpPanel?.hide();
+    tab.terminal.disconnect();
+    tm.closeActiveTab();
+  }, [tab]);
 });
 
 // ==================== 抽屉分段控制条与互斥联动 ====================
@@ -538,15 +631,24 @@ function applyDrawerToggle(drawer: 'sftp' | 'snippet' | 'agent', open: boolean):
   return true;
 }
 
+function requestDrawerToggle(drawer: 'sftp' | 'snippet' | 'agent', open: boolean): void {
+  const apply = () => {
+    applyDrawerToggle(drawer, open);
+    syncDrawerSegmentedControl();
+  };
+  const closesSftp = drawer === 'sftp' ? !open : open;
+  if (closesSftp && tabManager) tabManager.runAfterTransferConfirmation(apply);
+  else apply();
+  // While a confirmation is open (or after cancellation), keep the slider on the actual panel.
+  syncDrawerSegmentedControl();
+}
+
 function initTerminalDrawerControl(): void {
   const drawerBar = document.getElementById('terminal-drawer-segmented-bar');
   if (!drawerBar) return;
 
   terminalDrawerControl = new LiquidSegmentedDrawerControl(drawerBar, (drawer, open) => {
-    if (!applyDrawerToggle(drawer as 'sftp' | 'snippet' | 'agent', open)) {
-      // 抽屉不可用：回退透镜的激活态
-      terminalDrawerControl?.setActive(null);
-    }
+    requestDrawerToggle(drawer as 'sftp' | 'snippet' | 'agent', open);
   });
 }
 
@@ -557,29 +659,28 @@ function initTerminalDrawerControl(): void {
  */
 function initMobileDrawerButtons(): void {
   const closeMenu = () => mobileTerminalController.hideMoreMenu();
+  document.getElementById('mobile-tab-actions-btn')?.addEventListener('click', () => {
+    closeMenu();
+    const anchor = document.getElementById('mobile-more-btn');
+    if (anchor) tabManager?.showActiveTabMenu(anchor);
+  });
 
   document.getElementById('mobile-sftp-btn')?.addEventListener('click', () => {
     const tab = tabManager?.getActiveTab();
-    applyDrawerToggle('sftp', !(tab?.sftpPanel?.isVisible() ?? false));
+    requestDrawerToggle('sftp', !(tab?.sftpPanel?.isVisible() ?? false));
     closeMenu();
   });
 
   document.getElementById('mobile-agent-btn')?.addEventListener('click', () => {
     const tab = tabManager?.getActiveTab();
-    applyDrawerToggle('agent', !(tab?.agentPanel?.isOpen ?? false));
+    requestDrawerToggle('agent', !(tab?.agentPanel?.isOpen ?? false));
     closeMenu();
   });
 }
 
 // 移动端命令片段按钮
 function toggleSnippetManager(): void {
-  const tab = tabManager?.getActiveTab();
-  if (!snippetManager.isOpen()) {
-    tab?.sftpPanel?.hide();
-    tab?.agentPanel?.hide();
-  }
-  snippetManager.toggle();
-  syncDrawerSegmentedControl();
+  requestDrawerToggle('snippet', !snippetManager.isOpen());
 }
 
 document.getElementById('mobile-snippets-btn')?.addEventListener('click', toggleSnippetManager);
@@ -602,6 +703,9 @@ askAISelectionButton?.addEventListener('pointerdown', (event) => {
   event.stopPropagation();
 });
 askAISelectionButton?.addEventListener('click', () => {
+  tabManager?.askAIAboutActiveSelection();
+});
+document.getElementById('mobile-selection-ai-btn')?.addEventListener('click', () => {
   tabManager?.askAIAboutActiveSelection();
 });
 
@@ -844,9 +948,9 @@ async function restoreCloudTheme(
   expectedSelectionRevision: number
 ): Promise<void> {
   try {
-    const ok = await customThemeStore.fetchFromCloud();
-    if (ok) {
-      if (themeSelectionRevision !== expectedSelectionRevision) return;
+    const result = await customThemeStore.fetchFromCloud();
+    if (result === 'unavailable' || themeSelectionRevision !== expectedSelectionRevision) return;
+    if (result === 'restored') {
       const active = customThemeStore.getActiveTheme();
       if (active) {
         localStorage.setItem('cloudssh_imported_theme', JSON.stringify(active.data));
@@ -857,23 +961,6 @@ async function restoreCloudTheme(
         if (active) {
           applyImportedTheme(active.data);
         }
-        syncThemeSelectors(CUSTOM_THEME_VALUE);
-      }
-      return;
-    }
-
-    const response = await fetch('/api/user/theme');
-    if (!response.ok) return;
-    const payload = (await response.json()) as { theme?: unknown };
-    const cloudTheme = normalizeImportedTheme(payload.theme);
-
-    if (cloudTheme) {
-      if (themeSelectionRevision !== expectedSelectionRevision) return;
-      localStorage.setItem('cloudssh_imported_theme', JSON.stringify(cloudTheme));
-      ensureCustomOption();
-      if (initialSelection === null || initialSelection === CUSTOM_THEME_VALUE) {
-        localStorage.setItem('cloudssh_theme_selection', CUSTOM_THEME_VALUE);
-        applyImportedTheme(cloudTheme);
         syncThemeSelectors(CUSTOM_THEME_VALUE);
       }
       return;
@@ -910,29 +997,33 @@ function initPointerSpecularTracking(): void {
 
   let rafId: number | null = null;
   let targetCard: HTMLElement | null = null;
-  let px = 50;
-  let py = 0;
+  let pointerX = 0;
+  let pointerY = 0;
 
   document.addEventListener(
     'pointermove',
     (e: PointerEvent) => {
       const card = (e.target as HTMLElement | null)?.closest?.(
-        '.server-card, .cyber-box, .sftp-entry'
+        '.server-card, .sftp-entry'
       ) as HTMLElement | null;
       if (!card) {
         targetCard = null;
         return;
       }
-      const rect = card.getBoundingClientRect();
       targetCard = card;
-      px = Math.round(((e.clientX - rect.left) / rect.width) * 100);
-      py = Math.round(((e.clientY - rect.top) / rect.height) * 100);
+      pointerX = e.clientX;
+      pointerY = e.clientY;
 
       if (rafId === null) {
         rafId = requestAnimationFrame(() => {
           if (targetCard) {
-            targetCard.style.setProperty('--mx', `${px}%`);
-            targetCard.style.setProperty('--my', `${py}%`);
+            const rect = targetCard.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) {
+              const px = Math.round(((pointerX - rect.left) / rect.width) * 100);
+              const py = Math.round(((pointerY - rect.top) / rect.height) * 100);
+              targetCard.style.setProperty('--mx', `${px}%`);
+              targetCard.style.setProperty('--my', `${py}%`);
+            }
           }
           rafId = null;
         });
@@ -961,7 +1052,26 @@ function consumeAdminSetupRoute(): void {
   openAdminHashGeneratorDialog();
 }
 
+function finishAppLoading(): void {
+  const app = document.getElementById('app')!;
+  app.hidden = false;
+  app.removeAttribute('inert');
+  app.removeAttribute('aria-hidden');
+  document.getElementById('app-loading')?.remove();
+}
+
 async function init(): Promise<void> {
+  if (!window.crossOriginIsolated && location.search === '?signin') history.replaceState(null, '', '/' + location.hash);
+  if (rdpEntryId()) {
+    // The Worker already authenticated this page and checked profile ownership. The iframe,
+    // profile, ticket and WS still perform their own checks. Do not mount a second server list.
+    initI18n();
+    restoreTheme();
+    document.getElementById('app-loading')?.remove(); // Keep #app hidden and inert on this route.
+    rdpWorkspace = new RdpWorkspace(() => false, () => {}, true);
+    return;
+  }
+  mountAssistantIcons();
   clearLegacyAgentSessionDrafts();
   initI18n();
   initUserSpaceMobileMenu();
@@ -997,10 +1107,9 @@ async function init(): Promise<void> {
     });
   }
 
-  const drawerBar = document.getElementById('terminal-drawer-segmented-bar');
-  if (drawerBar) {
-    initTerminalDrawerControl();
-  }
+  initTerminalDrawerControl();
+  mcpManager.init();
+  mobileDevicesManager.init();
   initMobileDrawerButtons();
 
   document.addEventListener('cloudssh:active-terminal-change', () => {
@@ -1010,7 +1119,7 @@ async function init(): Promise<void> {
 
   document.addEventListener('click', (e) => {
     const target = e.target as HTMLElement | null;
-    if (target?.closest('#agent-close-btn, #sftp-close-btn, #snippet-close-btn')) {
+    if (target?.closest('#agent-close-btn, [data-sftp-close-btn], #snippet-close-btn')) {
       setTimeout(() => syncDrawerSegmentedControl(), 50);
     }
   });
@@ -1036,6 +1145,7 @@ async function init(): Promise<void> {
   const shareToken = takeShareTokenFromLocation();
   if (shareToken) {
     renderShareLanding(shareToken, showSharedTerminal);
+    finishAppLoading();
     return;
   }
 
@@ -1045,6 +1155,7 @@ async function init(): Promise<void> {
   // 独立终端标签页模式：URL 包含 wsUrl 参数
   if (isTerminalTab()) {
     initTerminalTab();
+    finishAppLoading();
     return;
   }
 
@@ -1055,21 +1166,38 @@ async function init(): Promise<void> {
   consumeAdminSetupRoute();
   window.addEventListener('hashchange', consumeAdminSetupRoute);
 
-  try {
-    // 检查是否已登录
-    const meRes = await fetch('/api/auth/me');
-    if (meRes.ok) {
-      const user = await meRes.json();
-      showUserSpace(user);
-      void restoreCloudTheme(initialThemeSelection, themeSelectionRevision);
-      return;
+  const loadingStatus = document.getElementById('app-loading-status')!;
+  const loadingError = document.getElementById('app-loading-error')!;
+  const retryButton = document.getElementById('app-loading-retry') as HTMLButtonElement;
+  let loading = false;
+  const loadPage = async (): Promise<void> => {
+    if (loading) return;
+    loading = true;
+    retryButton.disabled = true;
+    loadingStatus.classList.remove('hidden');
+    loadingStatus.setAttribute('aria-busy', 'true');
+    loadingError.classList.add('hidden');
+    try {
+      const state = await loadInitialAppState();
+      appConfig = state.config;
+      if (state.user) {
+        showUserSpace(state.user, state.config);
+        void restoreCloudTheme(initialThemeSelection, themeSelectionRevision);
+      } else if (!showAuthSection()) return;
+      finishAppLoading();
+      consumeAdminGitHubReturn(state.config, state.user?.login_method === 'password');
+    } catch {
+      // Unknown configuration/authentication is not permission to show an anonymous form.
+      loadingStatus.classList.add('hidden');
+      loadingError.classList.remove('hidden');
+      retryButton.disabled = false;
+    } finally {
+      loadingStatus.setAttribute('aria-busy', 'false');
+      loading = false;
     }
-  } catch {
-    // /api/auth/me 失败，继续显示匿名连接表单
-  }
-
-  // 未登录 → 显示匿名连接表单
-  showAuthSection();
+  };
+  retryButton.addEventListener('click', () => void loadPage());
+  await loadPage();
 }
 
 // 导出供 auth-form、server-list 和测试套件使用
